@@ -60,24 +60,24 @@ impl Glyph {
     }
 }
 
-/// Lays `colour` over the RGBA picture `rgba`, `width` pixels across, by `alpha`, where the glyph
-/// covers a square `size` pixels across centred on `centre`. Its edges are smoothed.
+/// Lays `color` over the RGBA picture `rgba`, `width` pixels across, by `alpha`, where the glyph
+/// covers `size` pixels, across and down, centered on `center`. Its edges are smoothed.
 pub fn draw(
     rgba: &mut [u8],
     width: usize,
     glyph: Glyph,
-    centre: (f32, f32),
-    size: f32,
-    colour: [u8; 3],
+    center: (f32, f32),
+    size: (f32, f32),
+    color: [u8; 3],
     alpha: f32,
 ) {
     const SAMPLES: usize = 4;
     let height = rgba.len() / 4 / width.max(1);
-    let half = size / 2.0;
-    let left = (centre.0 - half).floor().max(0.0) as usize;
-    let top = (centre.1 - half).floor().max(0.0) as usize;
-    let right = ((centre.0 + half).ceil() as usize).min(width);
-    let bottom = ((centre.1 + half).ceil() as usize).min(height);
+    let half = (size.0 / 2.0, size.1 / 2.0);
+    let left = (center.0 - half.0).floor().max(0.0) as usize;
+    let top = (center.1 - half.1).floor().max(0.0) as usize;
+    let right = ((center.0 + half.0).ceil() as usize).min(width);
+    let bottom = ((center.1 + half.1).ceil() as usize).min(height);
     for y in top..bottom {
         for x in left..right {
             let mut inside = 0;
@@ -85,21 +85,21 @@ pub fn draw(
                 for sx in 0..SAMPLES {
                     let px = x as f32 + (sx as f32 + 0.5) / SAMPLES as f32;
                     let py = y as f32 + (sy as f32 + 0.5) / SAMPLES as f32;
-                    inside +=
-                        usize::from(glyph.covers(((px - centre.0) / half, (py - centre.1) / half)));
+                    let at = ((px - center.0) / half.0, (py - center.1) / half.1);
+                    inside += usize::from(glyph.covers(at));
                 }
             }
             let cover = inside as f32 / (SAMPLES * SAMPLES) as f32 * alpha;
             if cover > 0.0 {
-                blend(&mut rgba[(y * width + x) * 4..][..3], colour, cover);
+                blend(&mut rgba[(y * width + x) * 4..][..3], color, cover);
             }
         }
     }
 }
 
-/// Lays `colour` over a pixel's `rgb` by `cover`.
-fn blend(rgb: &mut [u8], colour: [u8; 3], cover: f32) {
-    for (c, &over) in rgb.iter_mut().zip(&colour) {
+/// Lays `color` over a pixel's `rgb` by `cover`.
+fn blend(rgb: &mut [u8], color: [u8; 3], cover: f32) {
+    for (c, &over) in rgb.iter_mut().zip(&color) {
         *c = (f32::from(*c) + (f32::from(over) - f32::from(*c)) * cover).round() as u8;
     }
 }
@@ -155,19 +155,19 @@ pub fn draw_flash(frame: &mut [u8], size: (u32, u32), now: Instant) -> bool {
 }
 
 fn draw_shown(frame: &mut [u8], (width, height): (u32, u32), glyph: Glyph, strength: f32) {
-    let centre = (width as f32 / 2.0, height as f32 / 2.0);
+    let center = (width as f32 / 2.0, height as f32 / 2.0);
     let radius = DISC / 2.0;
     let (left, top) = (
-        (centre.0 - radius).max(0.0) as u32,
-        (centre.1 - radius).max(0.0) as u32,
+        (center.0 - radius).max(0.0) as u32,
+        (center.1 - radius).max(0.0) as u32,
     );
     let (right, bottom) = (
-        ((centre.0 + radius).ceil() as u32).min(width),
-        ((centre.1 + radius).ceil() as u32).min(height),
+        ((center.0 + radius).ceil() as u32).min(width),
+        ((center.1 + radius).ceil() as u32).min(height),
     );
     for y in top..bottom {
         for x in left..right {
-            let (dx, dy) = (x as f32 + 0.5 - centre.0, y as f32 + 0.5 - centre.1);
+            let (dx, dy) = (x as f32 + 0.5 - center.0, y as f32 + 0.5 - center.1);
             let edge = (radius - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0);
             if edge > 0.0 {
                 let i = ((y * width + x) * 4) as usize;
@@ -179,8 +179,8 @@ fn draw_shown(frame: &mut [u8], (width, height): (u32, u32), glyph: Glyph, stren
         frame,
         width as usize,
         glyph,
-        centre,
-        FLASH_GLYPH,
+        center,
+        (FLASH_GLYPH, FLASH_GLYPH),
         [255, 255, 255],
         0.9 * strength,
     );
@@ -223,8 +223,8 @@ mod tests {
     #[test]
     fn the_flash_darkens_the_middle_and_draws_the_glyph_white() {
         let (width, height) = (200u32, 160u32);
-        let grey = [100u8, 100, 100, 255];
-        let mut frame = grey.repeat((width * height) as usize);
+        let gray = [100u8, 100, 100, 255];
+        let mut frame = gray.repeat((width * height) as usize);
         draw_shown(&mut frame, (width, height), Glyph::Pause, 1.0);
         let at = |x: u32, y: u32| {
             let i = ((y * width + x) * 4) as usize;

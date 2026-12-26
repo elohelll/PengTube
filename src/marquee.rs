@@ -1,20 +1,12 @@
 //! The title of the video playing, under the search box: it rests at its start, then scrolls
 //! across until its start comes round again, whatever its length.
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use pengvin_mod::Host;
-use pengvin_mod::screens::{ScreenPaint, ScreenPoint};
-
 use crate::art::Art;
-use crate::{draw, home, ui};
+use crate::draw::Hold;
+use crate::{draw, ui};
 
-/// The watcher that paints the title.
-pub static HANDLE: AtomicU64 = AtomicU64::new(0);
-
-const SIZE: f32 = 17.0;
 /// How fast it scrolls, in pixels a second, and how long it rests at its start.
 const SPEED: f64 = 40.0;
 const REST: Duration = Duration::from_secs(2);
@@ -23,93 +15,72 @@ const GAP: u32 = 64;
 /// While it scrolls its edges fade over this many pixels.
 const FADE: u32 = 18;
 
-struct Marquee {
+/// How tall its text is.
+fn size(hold: Hold) -> f32 {
+    match hold {
+        Hold::Upright => 17.0,
+        Hold::Side => 14.5,
+    }
+}
+
+pub struct Marquee {
     title: String,
+    pub hold: Hold,
     /// The title drawn once, white over nothing, then room up to the next time it comes round.
     strip: Art,
-    since: Instant,
+    pub since: Instant,
     /// How far it had scrolled when last painted.
     painted: Option<u32>,
-    window: Vec<u8>,
-    when: Vec<ScreenPoint>,
-}
-
-static MARQUEE: Mutex<Option<Marquee>> = Mutex::new(None);
-
-fn lock() -> std::sync::MutexGuard<'static, Option<Marquee>> {
-    MARQUEE.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Shows `title` under the search box from the next frame, or takes it away now.
-pub fn show(session: &Host, title: Option<&str>) {
-    let mut marquee = lock();
-    match title {
-        Some(title) if marquee.as_ref().is_some_and(|m| m.title == title) => {}
-        Some(title) => *marquee = Some(Marquee::new(title)),
-        None => {
-            if marquee.take().is_some_and(|m| m.painted.is_some()) {
-                let handle = HANDLE.load(Ordering::Acquire);
-                session.screens().paint(handle, 0, (0, 0, 1, 1), &[]);
-            }
-        }
-    }
-}
-
-/// A frame: the title is painted where it has scrolled to, if that changed.
-pub fn tick(session: &Host, now: Instant) {
-    let mut marquee = lock();
-    let Some(m) = marquee.as_mut() else {
-        return;
-    };
-    let at = m.scrolled(now);
-    if m.painted == Some(at) {
-        return;
-    }
-    m.painted = Some(at);
-    window(&m.strip, at, &mut m.window);
-    let (x, y, width, height) = ui::TITLE;
-    session.screens().paint_when(
-        HANDLE.load(Ordering::Acquire),
-        0,
-        (x, y, width, height),
-        &m.window,
-        ScreenPaint::BLEND,
-        &m.when,
-        home::NEEDED,
-    );
 }
 
 impl Marquee {
+    pub fn is_of(&self, title: &str) -> bool {
+        self.title == title
+    }
+
+    /// Paints it into `out` where it has scrolled to at `now`. Whether that changed.
+    pub fn paint(&mut self, now: Instant, out: &mut Vec<u8>) -> bool {
+        let at = self.scrolled(now);
+        if self.painted == Some(at) {
+            return false;
+        }
+        self.painted = Some(at);
+        window(&self.strip, self.hold, at, out);
+        true
+    }
+
+    /// How long it stays as it is at `now`: while it rests, and then from pixel to pixel.
+    pub fn rests(&self, now: Instant) -> Duration {
+        let step = Duration::from_secs_f64(1.0 / SPEED);
+        let round = REST + Duration::from_secs_f64(f64::from(self.strip.width) / SPEED);
+        let shown = now.saturating_duration_since(self.since).as_secs_f64();
+        let into = Duration::from_secs_f64(shown % round.as_secs_f64());
+        REST.saturating_sub(into) + step
+    }
+
     /// How far it has scrolled at `now`.
     fn scrolled(&self, now: Instant) -> u32 {
         offset(now.saturating_duration_since(self.since), self.strip.width)
     }
 
-    fn new(title: &str) -> Marquee {
-        let (_, _, room, height) = ui::TITLE;
-        let wide = draw::width(draw::regular(), SIZE, title).ceil() as u32;
+    pub fn new(title: &str, hold: Hold) -> Marquee {
+        let (_, _, room, height) = ui::layout(hold).title;
+        let (font, size) = (draw::regular(hold), size(hold));
+        let wide = draw::width(font, size, title).ceil() as u32;
         // A short one comes round as it leaves, so only one shows at a time.
         let width = (wide + GAP).max(room);
         // White everywhere, so the text's edges stay white as they fade into what is under them.
         let mut strip = draw::canvas(width, height, [249, 249, 249, 0]);
         let clip = (0, i64::from(height));
         let at = (0.0, height as f32 - 6.0);
-        draw::text(
-            &mut strip,
-            draw::regular(),
-            SIZE,
-            title,
-            at,
-            [249, 249, 249, 255],
-            clip,
-        );
+        let white = [249, 249, 249, 255];
+        draw::text(&mut strip, font, size, title, at, white, clip);
         Marquee {
             title: title.to_string(),
+            hold,
             strip,
             since: Instant::now(),
             painted: None,
-            window: Vec::new(),
-            when: home::points(),
         }
     }
 }
@@ -126,8 +97,8 @@ fn offset(shown: Duration, length: u32) -> u32 {
 
 /// The part of `strip`, at least as wide as the window, that shows when it has scrolled `at`,
 /// coming round past its end, into `out`: the edges faded, the left one only once it moved.
-fn window(strip: &Art, at: u32, out: &mut Vec<u8>) {
-    let (_, _, room, height) = ui::TITLE;
+fn window(strip: &Art, hold: Hold, at: u32, out: &mut Vec<u8>) {
+    let (_, _, room, height) = ui::layout(hold).title;
     let (room, length) = (room as usize, strip.width as usize);
     let at = at as usize % length;
     out.clear();
@@ -180,7 +151,7 @@ mod tests {
 
     #[test]
     fn short_and_long_titles_alike_come_round_in_one_window() {
-        let (_, _, room, height) = ui::TITLE;
+        let (_, _, room, height) = ui::UPRIGHT.title;
         let cases = [
             ("a long title, from the start", room + 100, 0, [0, room - 1]),
             ("a long title, partway", room + 100, 30, [30, 30 + room - 1]),
@@ -197,7 +168,7 @@ mod tests {
                     strip.rgba[((row * length + column) * 4) as usize] = (column % 251) as u8;
                 }
             }
-            window(&strip, at, &mut out);
+            window(&strip, Hold::Upright, at, &mut out);
             assert_eq!(
                 out.len(),
                 (room * height * 4) as usize,
@@ -216,7 +187,7 @@ mod tests {
             );
             assert_eq!(alpha(room / 2), 255, "{name}: the middle does not fade");
         }
-        let short = Marquee::new("Hi");
+        let short = Marquee::new("Hi", Hold::Upright);
         assert_eq!(short.strip.width, room, "a short title fills the window");
         let later = short.since + REST + Duration::from_secs(1);
         assert_eq!(
@@ -224,5 +195,12 @@ mod tests {
             SPEED as u32,
             "and scrolls as a long one does"
         );
+        let step = Duration::from_millis(25);
+        assert_eq!(
+            short.rests(short.since),
+            REST + step,
+            "nothing to do at rest"
+        );
+        assert_eq!(short.rests(later), step, "then a pixel at a time");
     }
 }

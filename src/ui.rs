@@ -2,93 +2,157 @@
 //! PengTube is closed and for playing the next video, a search box, the title of the video
 //! playing, the video, and a feed of what the search found.
 //! The arrows move the highlight, accept chooses, and the keyboard types into the search box.
+//! With the phone on its side the feed is beside the rest, and what plays fills the screen.
 
-use std::time::{Duration, Instant};
-
-use crate::art::Art;
-use crate::draw::{self, Rect};
+use crate::art::{self, Art};
+use crate::draw::{self, Hold, Rect};
 use crate::feed;
 use crate::glyph::{self, Glyph};
 use crate::nav;
 
-/// The phone's screen.
-pub const SCREEN: (u32, u32) = (512, 1024);
-/// The name pill's room at the top.
-pub const HEADER: Rect = Rect {
-    x: 10.0,
-    y: 6.0,
-    width: 492.0,
-    height: 40.0,
+/// Where everything is on the screen, for the phone held one way.
+pub struct Layout {
+    pub hold: Hold,
+    /// The screen's size in pixels.
+    pub screen: (u32, u32),
+    /// How tall text, corners and the like are next to those upright.
+    tall: f32,
+    /// The name pill's room at the top.
+    pub header: Rect,
+    /// The switches and the volume, side by side under the name pill: play on once closed, play
+    /// the next, and how loud.
+    background: Rect,
+    autoplay: Rect,
+    volume: Rect,
+    search: Rect,
+    /// The penguin button, at the search box's left: PengTube's icon, round on the phone.
+    pub button: Rect,
+    /// Where the title of the video playing shows, under the search box, as `(x, y, width,
+    /// height)`. It cannot be selected.
+    pub title: (u32, u32, u32, u32),
+    /// The video, under the title, 16:9 as the phone shows it.
+    pub video: (u32, u32),
+    pub video_at: (u32, u32),
+    /// The video's controls, in a row under it: play or pause, back, forward, and the next video.
+    controls: Rect,
+    /// The feed's left and width, and its top with nothing playing and with a video.
+    feed: (f32, f32),
+    feed_top: (f32, f32),
+    /// A row of the feed: a thumbnail with a little room above and below.
+    row: f32,
+    /// A thumbnail's size: 16:9 as the phone shows it.
+    pub thumb: (u32, u32),
+    /// How tall the feed's text is next to that upright.
+    feed_tall: f32,
+}
+
+/// The size of the video as it is decoded, which is how it shows on the upright page.
+pub const VIDEO: (u32, u32) = (512, 326);
+
+/// While a video plays, four rows of the feed show under it and the top of a fifth, so the feed
+/// looks like it scrolls.
+pub static UPRIGHT: Layout = Layout {
+    hold: Hold::Upright,
+    screen: (512, 1024),
+    tall: 1.0,
+    header: rect(10.0, 6.0, 492.0, 40.0),
+    background: rect(16.0, 50.0, 152.0, 30.0),
+    autoplay: rect(180.0, 50.0, 152.0, 30.0),
+    volume: rect(344.0, 50.0, 152.0, 30.0),
+    search: rect(16.0, 84.0, 480.0, 46.0),
+    button: rect(24.0, 86.0, 42.0 * Hold::Upright.squeeze(), 42.0),
+    title: (16, 132, 480, 22),
+    video: VIDEO,
+    video_at: (0, 156),
+    controls: rect(16.0, 486.0, 480.0, 24.0),
+    feed: (0.0, 512.0),
+    feed_top: (156.0, 516.0),
+    row: 120.0,
+    thumb: (176, 112),
+    feed_tall: 1.0,
 };
-/// The switches and the volume, side by side under the name pill: play on once closed, play the
-/// next, and how loud.
-const BACKGROUND_SWITCH: Rect = Rect {
-    x: 16.0,
-    y: 50.0,
-    width: 152.0,
-    height: 30.0,
+
+/// The feed is at the right, all the way down, and the rest at the left.
+pub static SIDE: Layout = Layout {
+    hold: Hold::Side,
+    screen: (1024, 512),
+    tall: 0.77,
+    header: rect(20.0, 12.0, 480.0, 36.0),
+    background: rect(20.0, 56.0, 152.0, 28.0),
+    autoplay: rect(184.0, 56.0, 152.0, 28.0),
+    volume: rect(348.0, 56.0, 152.0, 28.0),
+    search: rect(20.0, 94.0, 480.0, 40.0),
+    button: rect(28.0, 96.0, 36.0 * Hold::Side.squeeze(), 36.0),
+    title: (20, 140, 480, 20),
+    video: (480, 238),
+    video_at: (20, 166),
+    controls: rect(20.0, 416.0, 480.0, 26.0),
+    feed: (512.0, 512.0),
+    feed_top: (6.0, 6.0),
+    row: 98.0,
+    thumb: (176, 88),
+    feed_tall: 0.84,
 };
-const AUTOPLAY_SWITCH: Rect = Rect {
-    x: 180.0,
-    y: 50.0,
-    width: 152.0,
-    height: 30.0,
-};
-const VOLUME_SLIDER: Rect = Rect {
-    x: 344.0,
-    y: 50.0,
-    width: 152.0,
-    height: 30.0,
-};
+
+const fn rect(x: f32, y: f32, width: f32, height: f32) -> Rect {
+    Rect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+/// The layout for the phone held as `hold`.
+pub fn layout(hold: Hold) -> &'static Layout {
+    match hold {
+        Hold::Upright => &UPRIGHT,
+        Hold::Side => &SIDE,
+    }
+}
+
+/// What the screen shows of the video.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum View {
+    /// The page, with the video in its place on it.
+    Page(Hold),
+    /// The video over the whole screen, with the phone on its side.
+    Full,
+}
+
+impl View {
+    pub fn hold(self) -> Hold {
+        match self {
+            View::Page(hold) => hold,
+            View::Full => Hold::Side,
+        }
+    }
+
+    /// How large the video is in it.
+    pub fn video(self) -> (u32, u32) {
+        match self {
+            View::Page(hold) => layout(hold).video,
+            View::Full => SIDE.screen,
+        }
+    }
+}
+
 /// The volume's steps, from silent to full, 5% each.
 pub const LOUDEST: u8 = 20;
 /// The volume until another is chosen: 75%.
 pub const FIRST_VOLUME: u8 = 15;
-const SEARCH: Rect = Rect {
-    x: 16.0,
-    y: 84.0,
-    width: 480.0,
-    height: 46.0,
-};
-/// The penguin button, at the search box's left: PengTube's icon, round on the phone.
-pub const BUTTON: Rect = Rect {
-    x: 24.0,
-    y: 86.0,
-    width: 42.0 * draw::SQUEEZE,
-    height: 42.0,
-};
-/// Where the title of the video playing shows, under the search box, as `(x, y, width,
-/// height)`. It cannot be selected.
-pub const TITLE: (u32, u32, u32, u32) = (16, 132, 480, 22);
-/// The video, under the title, 16:9 as the phone shows it.
-pub const VIDEO: (u32, u32) = (512, 326);
-pub const VIDEO_AT: (u32, u32) = (0, 156);
-/// The feed starts under the title, or under the video and its controls while one plays.
-const FEED_TOP: f32 = 156.0;
-/// The video's controls, in a row under it: play or pause, back, forward, and the next video.
-const CONTROLS: Rect = Rect {
-    x: 16.0,
-    y: (VIDEO_AT.1 + VIDEO.1) as f32 + 4.0,
-    width: 480.0,
-    height: 24.0,
-};
 const CONTROL_GAP: f32 = 12.0;
 /// How far back and forward a skip goes, in seconds.
 pub const SKIP: i32 = 10;
-/// A row of the feed: a thumbnail with a little room above and below. While a video plays, four
-/// rows show under it and the top of a fifth, so the feed looks like it scrolls.
-const ROW: f32 = 120.0;
 /// The room above a row's thumbnail.
 const ROW_PAD: f32 = 4.0;
 /// The feed asks for more once the highlight or the video playing is this many rows from its end.
 const NEAR: usize = 5;
-/// A thumbnail's size on the screen: 16:9 as the phone shows it.
-pub const THUMB: (u32, u32) = (176, 112);
 /// The longest search, in characters: room for any YouTube link, with its tracking fields.
 pub const LONGEST: usize = 500;
 
 const WHITE: [u8; 4] = [249, 249, 249, 255];
-const GREY: [u8; 4] = [170, 170, 170, 255];
+const GRAY: [u8; 4] = [170, 170, 170, 255];
 pub const RED: [u8; 4] = [230, 33, 23, 255];
 const FIELD: [u8; 4] = [40, 40, 40, 255];
 
@@ -100,7 +164,15 @@ pub struct Entry {
     pub length: String,
     /// How long it is, if YouTube says.
     pub seconds: Option<f64>,
-    pub thumb: Option<Art>,
+    /// Its thumbnail, upright and on its side.
+    pub thumb: Option<[Art; 2]>,
+}
+
+/// A thumbnail as fetched, the upright one's size, for both ways of holding the phone.
+pub fn thumbs(upright: Art) -> [Art; 2] {
+    let (width, height) = SIDE.thumb;
+    let side = art::resize(&upright, width, height);
+    [upright, side]
 }
 
 /// What the screen asks of PengTube after a press.
@@ -116,8 +188,8 @@ pub enum Action {
     Pause,
     /// Search for penguins, a search picked at random.
     Penguins,
-    /// The video turned to fill the screen, or back.
-    Turn,
+    /// The video fills the screen, or is back in its place.
+    Fill,
     /// Whether to play on once PengTube is closed, switched.
     Background(bool),
     /// Whether the next video plays when one ends, switched.
@@ -183,8 +255,10 @@ pub struct App {
     pub paused: bool,
     /// The video could not be played; its place says so.
     pub failed: bool,
-    /// Whether the video is turned to fill the screen.
-    pub turned: bool,
+    /// How the player holds the phone.
+    pub hold: Hold,
+    /// On its side, whether what plays fills the screen or is in its place on the page.
+    pub full: bool,
     pub background: bool,
     pub autoplay: bool,
     /// How loud, from 0, silent, to [`LOUDEST`].
@@ -212,7 +286,8 @@ impl App {
             title: None,
             paused: false,
             failed: false,
-            turned: false,
+            hold: Hold::Upright,
+            full: true,
             background,
             autoplay,
             volume: volume.min(LOUDEST),
@@ -221,23 +296,50 @@ impl App {
         }
     }
 
-    /// Rows of the feed that fit on the screen.
-    fn rows_shown(&self) -> usize {
-        ((SCREEN.1 as f32 - self.feed_top()) / ROW).floor().max(1.0) as usize
+    fn layout(&self) -> &'static Layout {
+        layout(self.hold)
     }
 
-    fn feed_top(&self) -> f32 {
-        if self.playing.is_some() {
-            CONTROLS.y + CONTROLS.height + 6.0
+    /// What the screen shows of the video.
+    pub fn view(&self) -> View {
+        let side = self.hold == Hold::Side;
+        if side && self.full && self.playing.is_some() && !self.failed {
+            View::Full
         } else {
-            FEED_TOP
+            View::Page(self.hold)
         }
     }
 
-    /// Moves the feed so the highlighted row shows.
+    /// The player turned the phone: on its side, what plays fills the screen.
+    pub fn rotate(&mut self, hold: Hold) {
+        self.hold = hold;
+        self.full = true;
+        self.follow();
+    }
+
+    /// Rows of the feed that fit on the screen.
+    fn rows_shown(&self) -> usize {
+        let layout = self.layout();
+        let room = layout.screen.1 as f32 - self.feed_top();
+        (room / layout.row).floor().max(1.0) as usize
+    }
+
+    fn feed_top(&self) -> f32 {
+        let (still, playing) = self.layout().feed_top;
+        if self.playing.is_some() {
+            playing
+        } else {
+            still
+        }
+    }
+
+    /// Moves the feed so the highlighted row shows. Beside the rest, it stays where it is once the
+    /// highlight leaves it.
     fn follow(&mut self) {
         if self.spot < FIRST_ROW {
-            self.top = 0;
+            if self.hold == Hold::Upright {
+                self.top = 0;
+            }
             return;
         }
         let row = self.spot - FIRST_ROW;
@@ -312,6 +414,7 @@ impl App {
         self.title = entry.map(|e| e.title.clone());
         self.paused = false;
         self.failed = false;
+        self.full = true;
         self.follow();
     }
 
@@ -319,7 +422,6 @@ impl App {
     pub fn fail(&mut self, id: &str) {
         if self.playing.as_deref() == Some(id) {
             self.failed = true;
-            self.turned = false;
         }
     }
 
@@ -369,47 +471,48 @@ impl App {
 
     /// Whether left and right turn the volume.
     pub fn sliding(&self) -> bool {
-        self.slide && self.typing.is_none() && !self.turned && self.spot == VOLUME_SPOT
+        let taken = self.slide && self.spot == VOLUME_SPOT;
+        taken && self.typing.is_none() && self.view() != View::Full
     }
 
-    /// Pause or turn what plays, from the keyboard or the controller; `None` for any other press,
-    /// or with nothing playing.
+    /// Pauses what plays, or on its side has it fill the screen or go back to its place; `None` for
+    /// any other press, or with nothing playing.
     fn control(&mut self, press: u8) -> Option<Action> {
         self.playing.as_ref()?;
         match press {
-            // There is nothing to pause or turn.
-            nav::PAUSE | nav::TURN if self.failed => Some(Action::None),
+            // There is nothing to pause or fill the screen with.
+            nav::PAUSE | nav::FILL if self.failed => Some(Action::None),
             nav::PAUSE => {
                 self.paused = !self.paused;
                 Some(Action::Pause)
             }
-            nav::TURN => {
-                self.turned = !self.turned;
-                Some(Action::Turn)
+            nav::FILL if self.hold == Hold::Side => {
+                self.full = !self.full;
+                Some(Action::Fill)
             }
             _ => None,
         }
     }
 
-    /// One press of the arrows, accept, back, pause or turn, as `nav` bits.
+    /// One press of the arrows, accept, back, pause or fill, as `nav` bits.
     pub fn press(&mut self, press: u8) -> Action {
         // While typing, accept sends the search and back leaves the box, as Enter and Esc do.
         if self.typing.is_some() {
             return match press {
-                nav::ACCEPT => self.key(VK_ENTER, false),
-                nav::BACK => self.key(VK_ESCAPE, false),
+                nav::ACCEPT => self.key(VK_ENTER),
+                nav::BACK => self.key(VK_ESCAPE),
                 _ => Action::None,
             };
         }
         if let Some(action) = self.control(press) {
             return action;
         }
-        // While the video fills the screen, back turns it back and nothing else moves; pause and
-        // turn came first.
-        if self.turned {
+        // While the video fills the screen, back puts it in its place on the page and nothing else
+        // moves; pause and fill came first.
+        if self.view() == View::Full {
             if press == nav::BACK {
-                self.turned = false;
-                return Action::Turn;
+                self.full = false;
+                return Action::Fill;
             }
             return Action::None;
         }
@@ -426,6 +529,10 @@ impl App {
         }
         let last = FIRST_ROW + self.entries.len();
         let playing = self.playing.is_some();
+        if self.hold == Hold::Side && self.cross(press) {
+            self.follow();
+            return Action::Redraw;
+        }
         match press {
             // Up goes to the switch above: the penguin button is under the first, the search box
             // reaches under the second.
@@ -481,6 +588,31 @@ impl App {
         Action::Redraw
     }
 
+    /// On its side, left and right also go between the feed and what is beside it. Whether `press`
+    /// did.
+    fn cross(&mut self, press: u8) -> bool {
+        let last_control = self.control + 1 >= CONTROL_ORDER.len();
+        let at_edge = match self.spot {
+            VOLUME_SPOT | SEARCH_SPOT => true,
+            CONTROLS_SPOT => last_control,
+            _ => false,
+        };
+        match press {
+            nav::RIGHT if at_edge && !self.entries.is_empty() => {
+                self.spot = FIRST_ROW + self.top;
+                true
+            }
+            nav::LEFT if self.spot >= FIRST_ROW => {
+                self.spot = match self.playing {
+                    Some(_) => CONTROLS_SPOT,
+                    None => SEARCH_SPOT,
+                };
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// A key pressed with Ctrl held, while the search box takes typing: V pastes, Backspace clears
     /// the box.
     pub fn chord(&mut self, vk: u8) -> Action {
@@ -500,26 +632,26 @@ impl App {
     /// Puts `text`, pasted, at the end of the search being typed, as one line and no longer than
     /// [`LONGEST`] in all. Whether the box changed.
     pub fn paste(&mut self, text: &str) -> bool {
+        self.write(&crate::link::clean(text))
+    }
+
+    /// Puts `text`, typed, at the end of the search being typed, as far as it fits in [`LONGEST`].
+    /// Whether the box changed.
+    pub fn write(&mut self, text: &str) -> bool {
         let Some(typing) = self.typing.as_mut() else {
             return false;
         };
-        let text = crate::link::clean(text);
         let room = LONGEST.saturating_sub(typing.chars().count());
         let before = typing.len();
         typing.extend(text.chars().take(room));
         typing.len() != before
     }
 
-    /// A key pressed on the keyboard while nothing is typed: space pauses, R turns the video to
-    /// fill the screen and back.
-    pub fn key(&mut self, vk: u8, shift: bool) -> Action {
+    /// A key pressed on the keyboard while the search box takes typing. What it types comes to
+    /// [`App::write`].
+    pub fn key(&mut self, vk: u8) -> Action {
         let Some(typing) = self.typing.as_mut() else {
-            let press = match vk {
-                VK_SPACE => nav::PAUSE,
-                VK_R => nav::TURN,
-                _ => 0,
-            };
-            return self.control(press).unwrap_or(Action::None);
+            return Action::None;
         };
         match vk {
             VK_ENTER => {
@@ -539,34 +671,31 @@ impl App {
                 typing.pop();
                 Action::Redraw
             }
-            _ => match typed(vk, shift) {
-                Some(c) if typing.chars().count() < LONGEST => {
-                    typing.push(c);
-                    Action::Redraw
-                }
-                _ => Action::None,
-            },
+            _ => Action::None,
         }
     }
 
     /// The screen as it is now, over `backdrop`, with the player's name pill at the top and
     /// PengTube's icon as the penguin button.
     pub fn draw(&self, backdrop: &Art, pill: Option<&Art>, icon: Option<&Art>) -> Art {
-        let (width, height) = SCREEN;
+        let layout = self.layout();
+        let (hold, (width, height)) = (layout.hold, layout.screen);
         let mut canvas = draw::canvas(width, height, [15, 15, 15, 255]);
         let all = (0, i64::from(height));
         draw::picture(&mut canvas, backdrop, 0, 0, all);
         match pill {
             Some(pill) => {
-                let x = HEADER.x as i64 + (HEADER.width as i64 - i64::from(pill.width)) / 2;
-                let y = HEADER.y as i64 + (HEADER.height as i64 - i64::from(pill.height)) / 2;
+                let room = layout.header;
+                let x = room.x as i64 + (room.width as i64 - i64::from(pill.width)) / 2;
+                let y = room.y as i64 + (room.height as i64 - i64::from(pill.height)) / 2;
                 draw::picture(&mut canvas, pill, x, y, all);
             }
             None => {
-                let size = 34.0;
+                let (room, font, size) = (layout.header, draw::bold(hold), 34.0 * layout.tall);
                 let name = "PengTube";
-                let x = (width as f32 - draw::width(draw::bold(), size, name)) / 2.0;
-                draw::text(&mut canvas, draw::bold(), size, name, (x, 46.0), WHITE, all);
+                let x = room.x + (room.width - draw::width(font, size, name)) / 2.0;
+                let at = (x, room.y + room.height);
+                draw::text(&mut canvas, font, size, name, at, WHITE, all);
             }
         }
         self.draw_switches(&mut canvas);
@@ -575,71 +704,78 @@ impl App {
             self.draw_controls(&mut canvas);
         }
         if self.failed {
-            let (size, note) = (22.0, "Cannot play this video");
-            let x = (width as f32 - draw::width(draw::regular(), size, note)) / 2.0;
-            let y = (VIDEO_AT.1 + VIDEO.1 / 2) as f32;
-            draw::text(&mut canvas, draw::regular(), size, note, (x, y), GREY, all);
+            let (font, size) = (draw::regular(hold), 22.0 * layout.tall);
+            let note = "Cannot play this video";
+            let ((left, top), (wide, high)) = (layout.video_at, layout.video);
+            let x = left as f32 + (wide as f32 - draw::width(font, size, note)) / 2.0;
+            let at = (x, (top + high / 2) as f32);
+            draw::text(&mut canvas, font, size, note, at, GRAY, all);
         }
         self.draw_feed(&mut canvas);
         canvas
     }
 
     fn draw_search(&self, canvas: &mut Art, icon: Option<&Art>) {
-        let all = (0, i64::from(SCREEN.1));
-        let radius = SEARCH.height / 2.0;
-        draw::fill(canvas, SEARCH, radius, FIELD);
+        let layout = self.layout();
+        let (hold, search, button) = (layout.hold, layout.search, layout.button);
+        let (all, tall) = ((0, i64::from(layout.screen.1)), layout.tall);
+        let (radius, thick) = (search.height / 2.0, 2.5 * tall);
+        draw::fill(canvas, hold, search, radius, FIELD);
         if let Some(icon) = icon {
-            let x = BUTTON.x + (BUTTON.width - icon.width as f32) / 2.0;
-            let y = BUTTON.y + (BUTTON.height - icon.height as f32) / 2.0;
+            let x = button.x + (button.width - icon.width as f32) / 2.0;
+            let y = button.y + (button.height - icon.height as f32) / 2.0;
             draw::picture(canvas, icon, x.round() as i64, y.round() as i64, all);
         }
         if self.spot == PENGUIN_SPOT {
-            let ring = Rect {
-                x: BUTTON.x - 3.0,
-                y: BUTTON.y - 3.0,
-                width: BUTTON.width + 6.0,
-                height: BUTTON.height + 6.0,
-            };
-            draw::outline(canvas, ring, ring.height / 2.0, 2.5, WHITE);
+            let out = 3.0 * tall;
+            let ring = rect(
+                button.x - 3.0,
+                button.y - out,
+                button.width + 6.0,
+                button.height + 2.0 * out,
+            );
+            draw::outline(canvas, hold, ring, ring.height / 2.0, thick, WHITE);
         }
-        let size = SEARCH_TEXT;
-        let (left, room) = search_text();
-        let (shown, colour) = match &self.typing {
+        let (font, size) = (draw::regular(hold), SEARCH_TEXT * tall);
+        let (left, room) = layout.search_text();
+        let (shown, color) = match &self.typing {
             // The end of what is typed shows, then the cursor.
-            Some(typing) => (tail(size, &format!("{typing}|"), room), WHITE),
-            None if self.query.is_empty() => ("Search".to_string(), GREY),
+            Some(typing) => (tail(font, size, &format!("{typing}|"), room), WHITE),
+            None if self.query.is_empty() => ("Search".to_string(), GRAY),
             None => {
                 let shown = short_link(&self.query);
-                let lines = draw::wrap(draw::regular(), size, shown, room, 1);
+                let lines = draw::wrap(font, size, shown, room, 1);
                 (lines.into_iter().next().unwrap_or_default(), WHITE)
             }
         };
-        let baseline = SEARCH.y + SEARCH.height / 2.0 + 8.0;
+        let baseline = search.y + search.height / 2.0 + 8.0 * tall;
         let at = (left, baseline);
-        draw::text(canvas, draw::regular(), size, &shown, at, colour, all);
+        draw::text(canvas, font, size, &shown, at, color, all);
         if self.typing.is_some() {
-            draw::outline(canvas, SEARCH, radius, 2.5, RED);
+            draw::outline(canvas, hold, search, radius, thick, RED);
         } else if self.spot == SEARCH_SPOT {
-            draw::outline(canvas, SEARCH, radius, 2.5, WHITE);
+            draw::outline(canvas, hold, search, radius, thick, WHITE);
         }
     }
 
     fn draw_switches(&self, canvas: &mut Art) {
+        let layout = self.layout();
         let spots = [
             (
-                BACKGROUND_SWITCH,
+                layout.background,
                 "Play in BG",
                 self.background,
                 BACKGROUND_SPOT,
             ),
-            (AUTOPLAY_SWITCH, "Autoplay", self.autoplay, AUTOPLAY_SPOT),
+            (layout.autoplay, "Autoplay", self.autoplay, AUTOPLAY_SPOT),
         ];
         for (rect, words, on, spot) in spots {
-            draw_switch(canvas, rect, words, on, self.spot == spot);
+            draw_switch(canvas, layout, rect, words, on, self.spot == spot);
         }
         draw_slider(
             canvas,
-            VOLUME_SLIDER,
+            layout,
+            layout.volume,
             "Volume",
             self.volume,
             self.spot == VOLUME_SPOT,
@@ -650,18 +786,22 @@ impl App {
     /// The video's controls, each an icon in its share of the row, the skips with how far they
     /// go beside them; the one highlighted outlined.
     fn draw_controls(&self, canvas: &mut Art) {
-        let all = (0, i64::from(SCREEN.1));
+        let layout = self.layout();
+        let (hold, controls, tall) = (layout.hold, layout.controls, layout.tall);
+        let all = (0, i64::from(layout.screen.1));
         let count = CONTROL_ORDER.len() as f32;
-        let wide = (CONTROLS.width - CONTROL_GAP * (count - 1.0)) / count;
+        let wide = (controls.width - CONTROL_GAP * (count - 1.0)) / count;
         let seconds = SKIP.to_string();
-        let size = 14.0;
+        // On its side the row is a little taller for its text, and the glyphs as wide as upright.
+        let (font, size) = (draw::regular(hold), 14.0 * tall.max(0.9));
+        let glyph_size = (13.0, 13.0 * tall);
         for (n, control) in CONTROL_ORDER.into_iter().enumerate() {
             let rect = Rect {
-                x: CONTROLS.x + n as f32 * (wide + CONTROL_GAP),
+                x: controls.x + n as f32 * (wide + CONTROL_GAP),
                 width: wide,
-                ..CONTROLS
+                ..controls
             };
-            draw::fill(canvas, rect, rect.height / 2.0, FIELD);
+            draw::fill(canvas, hold, rect, rect.height / 2.0, FIELD);
             let glyph = match control {
                 Control::PlayPause if self.paused => Glyph::Play,
                 Control::PlayPause => Glyph::Pause,
@@ -670,10 +810,9 @@ impl App {
                 Control::Next => Glyph::Next,
             };
             let words = matches!(control, Control::Back | Control::Forward);
-            let text = draw::width(draw::regular(), size, &seconds);
-            let glyph_size = 13.0;
+            let text = draw::width(font, size, &seconds);
             let gap = 5.0;
-            let span = glyph_size + if words { gap + text } else { 0.0 };
+            let span = glyph_size.0 + if words { gap + text } else { 0.0 };
             let left = rect.x + (rect.width - span) / 2.0;
             let middle = rect.y + rect.height / 2.0;
             let [r, g, b, _] = WHITE;
@@ -682,201 +821,203 @@ impl App {
                 &mut canvas.rgba,
                 width,
                 glyph,
-                (left + glyph_size / 2.0, middle),
+                (left + glyph_size.0 / 2.0, middle),
                 glyph_size,
                 [r, g, b],
                 1.0,
             );
             if words {
-                let at = (left + glyph_size + gap, middle + size * 0.35);
-                draw::text(canvas, draw::regular(), size, &seconds, at, WHITE, all);
+                let at = (left + glyph_size.0 + gap, middle + size * 0.35);
+                draw::text(canvas, font, size, &seconds, at, WHITE, all);
             }
             if self.spot == CONTROLS_SPOT && self.control == n {
-                draw::outline(canvas, rect, rect.height / 2.0, 2.5, WHITE);
+                draw::outline(canvas, hold, rect, rect.height / 2.0, 2.5 * tall, WHITE);
             }
         }
     }
 
     fn draw_feed(&self, canvas: &mut Art) {
-        let top = self.feed_top();
-        let clip = (top as i64, i64::from(SCREEN.1));
+        let layout = self.layout();
+        let (hold, tall) = (layout.hold, layout.feed_tall);
+        let (regular, bold) = (draw::regular(hold), draw::bold(hold));
+        let ((left, wide), top) = (layout.feed, self.feed_top());
+        let bottom = layout.screen.1;
+        let clip = (top as i64, i64::from(bottom));
+        let centered = |canvas: &mut Art, size: f32, words: &str, y: f32| {
+            let x = left + (wide - draw::width(regular, size, words)) / 2.0;
+            draw::text(canvas, regular, size, words, (x, y), GRAY, clip);
+        };
         if let Some(note) = &self.note {
-            let size = 22.0;
-            let x = (SCREEN.0 as f32 - draw::width(draw::regular(), size, note)) / 2.0;
-            draw::text(
-                canvas,
-                draw::regular(),
-                size,
-                note,
-                (x, top + 60.0),
-                GREY,
-                clip,
-            );
+            centered(canvas, 22.0 * tall, note, top + 60.0);
             return;
         }
+        let thumb = (layout.thumb.0 as f32, layout.thumb.1 as f32);
         for (row, entry) in self.entries.iter().enumerate().skip(self.top) {
-            let y = top + (row - self.top) as f32 * ROW;
-            if y >= SCREEN.1 as f32 {
+            let y = top + (row - self.top) as f32 * layout.row;
+            if y >= bottom as f32 {
                 break;
             }
-            let thumb_at = (12, (y + ROW_PAD) as i64);
+            let thumb_at = (left + 12.0, y + ROW_PAD);
             match &entry.thumb {
-                Some(thumb) => draw::picture(canvas, thumb, thumb_at.0, thumb_at.1, clip),
-                None => {
-                    let rect = Rect {
-                        x: thumb_at.0 as f32,
-                        y: thumb_at.1 as f32,
-                        width: THUMB.0 as f32,
-                        height: THUMB.1 as f32,
+                Some([upright, side]) => {
+                    let thumb = match hold {
+                        Hold::Upright => upright,
+                        Hold::Side => side,
                     };
-                    draw::fill(canvas, rect, 0.0, FIELD);
+                    draw::picture(canvas, thumb, thumb_at.0 as i64, thumb_at.1 as i64, clip);
+                }
+                None => {
+                    let place = rect(thumb_at.0, thumb_at.1.floor(), thumb.0, thumb.1);
+                    draw::fill(canvas, hold, place, 0.0, FIELD);
                 }
             }
             if !entry.length.is_empty() {
-                let size = 14.0;
-                let w = draw::width(draw::bold(), size, &entry.length);
-                let tag = Rect {
-                    x: 12.0 + THUMB.0 as f32 - w - 12.0,
-                    y: y + ROW_PAD + THUMB.1 as f32 - 22.0,
-                    width: w + 8.0,
-                    height: 18.0,
-                };
-                draw::fill(canvas, tag, 4.0, [0, 0, 0, 200]);
-                let at = (tag.x + 4.0, tag.y + 14.0);
-                draw::text(canvas, draw::bold(), size, &entry.length, at, WHITE, clip);
+                let size = 14.0 * tall;
+                let w = draw::width(bold, size, &entry.length);
+                let tag = rect(
+                    thumb_at.0 + thumb.0 - w - 12.0,
+                    thumb_at.1 + thumb.1 - 22.0 * tall,
+                    w + 8.0,
+                    18.0 * tall,
+                );
+                draw::fill(canvas, hold, tag, 4.0 * tall, [0, 0, 0, 200]);
+                let at = (tag.x + 4.0, tag.y + 14.0 * tall);
+                draw::text(canvas, bold, size, &entry.length, at, WHITE, clip);
             }
-            let x = 12.0 + THUMB.0 as f32 + 14.0;
-            let room = SCREEN.0 as f32 - x - 12.0;
-            let size = 19.0;
-            let lines = draw::wrap(draw::bold(), size, &entry.title, room, 3);
+            let x = thumb_at.0 + thumb.0 + 14.0;
+            let room = left + wide - x - 12.0;
+            let (size, step) = (19.0 * tall, 24.0 * tall);
+            let lines = draw::wrap(bold, size, &entry.title, room, 3);
             for (n, line) in lines.iter().enumerate() {
-                let at = (x, y + 28.0 + n as f32 * 24.0);
-                draw::text(canvas, draw::bold(), size, line, at, WHITE, clip);
+                let at = (x, y + 28.0 * tall + n as f32 * step);
+                draw::text(canvas, bold, size, line, at, WHITE, clip);
             }
-            let under = draw::wrap(draw::regular(), 15.0, &entry.channel, room, 1);
+            let under = draw::wrap(regular, 15.0 * tall, &entry.channel, room, 1);
             if let Some(channel) = under.first() {
-                let at = (x, y + 30.0 + lines.len() as f32 * 24.0);
-                draw::text(canvas, draw::regular(), 15.0, channel, at, GREY, clip);
+                let at = (x, y + 30.0 * tall + lines.len() as f32 * step);
+                draw::text(canvas, regular, 15.0 * tall, channel, at, GRAY, clip);
             }
-            let rect = Rect {
-                x: 4.0,
-                y: y + 1.0,
-                width: SCREEN.0 as f32 - 8.0,
-                height: ROW - 2.0,
-            };
+            let around = rect(left + 4.0, y + 1.0, wide - 8.0, layout.row - 2.0);
             let highlighted = self.spot == FIRST_ROW + row;
             if highlighted {
-                draw::outline(canvas, rect, 12.0, 3.0, WHITE);
+                draw::outline(canvas, hold, around, 12.0 * tall, 3.0 * tall, WHITE);
             }
             // The video playing has a thin red border; on the highlighted row it sits just inside
             // the highlight, so both show.
             if self.playing.as_deref() == Some(entry.id.as_str()) {
                 let (ring, radius) = if highlighted {
                     let inset = Rect {
-                        x: rect.x + draw::SQUEEZE,
-                        y: rect.y + 1.0,
-                        width: rect.width - 2.0 * draw::SQUEEZE,
-                        height: rect.height - 2.0,
+                        x: around.x + hold.squeeze(),
+                        y: around.y + 1.0,
+                        width: around.width - 2.0 * hold.squeeze(),
+                        height: around.height - 2.0,
                     };
-                    (inset, 11.0)
+                    (inset, 11.0 * tall)
                 } else {
-                    (rect, 12.0)
+                    (around, 12.0 * tall)
                 };
-                draw::outline(canvas, ring, radius, 2.0, RED);
+                draw::outline(canvas, hold, ring, radius, 2.0 * tall, RED);
             }
         }
         if self.loading {
-            let y = top + self.entries.len().saturating_sub(self.top) as f32 * ROW;
-            let (size, words) = (19.0, "Loading…");
-            let x = (SCREEN.0 as f32 - draw::width(draw::regular(), size, words)) / 2.0;
-            draw::text(
-                canvas,
-                draw::regular(),
-                size,
-                words,
-                (x, y + 40.0),
-                GREY,
-                clip,
-            );
+            let y = top + self.entries.len().saturating_sub(self.top) as f32 * layout.row;
+            centered(canvas, 19.0 * tall, "Loading…", y + 40.0);
         }
     }
 }
 
 /// A switch in `rect`: its words, then the switch itself beside them, red and to the right when
-/// `on`, both centred, and outlined when `selected`.
-fn draw_switch(canvas: &mut Art, rect: Rect, words: &str, on: bool, selected: bool) {
-    let all = (0, i64::from(SCREEN.1));
-    let size = 18.0;
-    let (wide, gap, track_width) = (draw::width(draw::regular(), size, words), 12.0, 46.0);
+/// `on`, both centered, and outlined when `selected`.
+fn draw_switch(
+    canvas: &mut Art,
+    layout: &Layout,
+    rect: Rect,
+    words: &str,
+    on: bool,
+    selected: bool,
+) {
+    let (hold, tall) = (layout.hold, layout.tall);
+    let all = (0, i64::from(layout.screen.1));
+    let (font, size) = (draw::regular(hold), 18.0 * tall);
+    let (wide, gap, track_width) = (draw::width(font, size, words), 12.0, 46.0);
     let left = rect.x + (rect.width - wide - gap - track_width) / 2.0;
-    let at = (left, rect.y + rect.height / 2.0 + 6.0);
-    draw::text(canvas, draw::regular(), size, words, at, WHITE, all);
+    let at = (left, rect.y + rect.height / 2.0 + 6.0 * tall);
+    draw::text(canvas, font, size, words, at, WHITE, all);
     let track = Rect {
         x: left + wide + gap,
-        y: rect.y + (rect.height - 20.0) / 2.0,
+        y: rect.y + (rect.height - 20.0 * tall) / 2.0,
         width: track_width,
-        height: 20.0,
+        height: 20.0 * tall,
     };
-    let colour = if on { RED } else { [90, 90, 90, 255] };
-    draw::fill(canvas, track, 10.0, colour);
+    let color = if on { RED } else { [90, 90, 90, 255] };
+    draw::fill(canvas, hold, track, 10.0 * tall, color);
     let knob = Rect {
         x: if on {
             track.x + track.width - 20.0
         } else {
             track.x + 2.0
         },
-        y: track.y + 1.0,
+        y: track.y + tall,
         width: 18.0,
-        height: 18.0,
+        height: 18.0 * tall,
     };
-    draw::fill(canvas, knob, 9.0, WHITE);
+    draw::fill(canvas, hold, knob, 9.0 * tall, WHITE);
     if selected {
-        draw::outline(canvas, rect, rect.height / 2.0, 2.5, WHITE);
+        draw::outline(canvas, hold, rect, rect.height / 2.0, 2.5 * tall, WHITE);
     }
 }
 
 /// A slider in `rect`: its words, then a track filled red up to `step` of [`LOUDEST`] with the knob
-/// there, both centred, and outlined when `selected`.
+/// there, both centered, and outlined when `selected`.
 /// `taken` rings the knob in the highlight's place: left and right turn it.
-fn draw_slider(canvas: &mut Art, rect: Rect, words: &str, step: u8, selected: bool, taken: bool) {
-    let all = (0, i64::from(SCREEN.1));
-    let size = 18.0;
-    let (wide, gap, track_width) = (draw::width(draw::regular(), size, words), 12.0, 56.0);
+fn draw_slider(
+    canvas: &mut Art,
+    layout: &Layout,
+    rect: Rect,
+    words: &str,
+    step: u8,
+    selected: bool,
+    taken: bool,
+) {
+    let (hold, tall) = (layout.hold, layout.tall);
+    let all = (0, i64::from(layout.screen.1));
+    let (font, size) = (draw::regular(hold), 18.0 * tall);
+    let (wide, gap, track_width) = (draw::width(font, size, words), 12.0, 56.0);
     let left = rect.x + (rect.width - wide - gap - track_width) / 2.0;
-    let at = (left, rect.y + rect.height / 2.0 + 6.0);
-    draw::text(canvas, draw::regular(), size, words, at, WHITE, all);
+    let at = (left, rect.y + rect.height / 2.0 + 6.0 * tall);
+    draw::text(canvas, font, size, words, at, WHITE, all);
     let track = Rect {
         x: left + wide + gap,
-        y: rect.y + (rect.height - 6.0) / 2.0,
+        y: rect.y + (rect.height - 6.0 * tall) / 2.0,
         width: track_width,
-        height: 6.0,
+        height: 6.0 * tall,
     };
-    draw::fill(canvas, track, 3.0, [90, 90, 90, 255]);
+    draw::fill(canvas, hold, track, 3.0 * tall, [90, 90, 90, 255]);
     // The knob's middle goes from one end of the track to the other, its edges staying on it.
     let middle = 9.0 + (track.width - 18.0) * f32::from(step) / f32::from(LOUDEST);
     let filled = Rect {
         width: middle,
         ..track
     };
-    draw::fill(canvas, filled, 3.0, RED);
+    draw::fill(canvas, hold, filled, 3.0 * tall, RED);
     let knob = Rect {
         x: track.x + middle - 9.0,
-        y: rect.y + (rect.height - 18.0) / 2.0,
+        y: rect.y + (rect.height - 18.0 * tall) / 2.0,
         width: 18.0,
-        height: 18.0,
+        height: 18.0 * tall,
     };
-    draw::fill(canvas, knob, 9.0, WHITE);
+    draw::fill(canvas, hold, knob, 9.0 * tall, WHITE);
     if taken {
         let ring = Rect {
             x: knob.x - 4.0,
-            y: knob.y - 4.0,
+            y: knob.y - 4.0 * tall,
             width: knob.width + 8.0,
-            height: knob.height + 8.0,
+            height: knob.height + 8.0 * tall,
         };
-        draw::outline(canvas, ring, ring.height / 2.0, 2.0, WHITE);
+        draw::outline(canvas, hold, ring, ring.height / 2.0, 2.0 * tall, WHITE);
     }
     if selected && !taken {
-        draw::outline(canvas, rect, rect.height / 2.0, 2.5, WHITE);
+        draw::outline(canvas, hold, rect, rect.height / 2.0, 2.5 * tall, WHITE);
     }
 }
 
@@ -888,15 +1029,13 @@ pub fn gain(step: u8) -> f32 {
 pub const VK_BACKSPACE: u8 = 0x08;
 pub const VK_ENTER: u8 = 0x0d;
 pub const VK_ESCAPE: u8 = 0x1b;
-pub const VK_SPACE: u8 = 0x20;
-pub const VK_R: u8 = 0x52;
 pub const VK_V: u8 = 0x56;
 
 /// As much of the end of `text` as fits in `room` at `size`.
-fn tail(size: f32, text: &str, room: f32) -> String {
+fn tail(font: draw::Type, size: f32, text: &str, room: f32) -> String {
     let mut start = text.len();
     for (at, _) in text.char_indices().rev() {
-        if draw::width(draw::regular(), size, &text[at..]) > room {
+        if draw::width(font, size, &text[at..]) > room {
             break;
         }
         start = at;
@@ -927,78 +1066,15 @@ fn short_link(query: &str) -> &str {
     &shown[..end]
 }
 
-/// The character a key types, on a US layout: letters, digits, space and the punctuation words
-/// and links are written with.
-pub fn typed(vk: u8, shift: bool) -> Option<char> {
-    let c = match vk {
-        0x41..=0x5a if shift => vk as char,
-        0x41..=0x5a => (vk as char).to_ascii_lowercase(),
-        b'1' if shift => '!',
-        b'2' if shift => '@',
-        b'3' if shift => '#',
-        b'5' if shift => '%',
-        b'7' if shift => '&',
-        b'9' if shift => '(',
-        b'0' if shift => ')',
-        0x30..=0x39 => vk as char,
-        0xbb if shift => '+',
-        0xbb => '=',
-        VK_SPACE => ' ',
-        0xbd if shift => '_',
-        0xbd => '-',
-        0xde if shift => '"',
-        0xde => '\'',
-        0xbc => ',',
-        0xbe => '.',
-        0xbf if shift => '?',
-        0xbf => '/',
-        0xba if shift => ':',
-        0xba => ';',
-        _ => return None,
-    };
-    Some(c)
-}
-
-/// A key held in the search box types again after [`REPEAT_AFTER`], then every [`REPEAT_EVERY`],
-/// as keyboards do.
-pub const REPEAT_AFTER: Duration = Duration::from_millis(450);
-pub const REPEAT_EVERY: Duration = Duration::from_millis(35);
-
-/// The key last pressed that types or deletes, while it is held.
-#[derive(Default)]
-pub struct Repeat {
-    key: Option<(u8, Instant)>,
-}
-
-impl Repeat {
-    /// One poll at `now`, with the keys just pressed and all those held: the key to type again,
-    /// if it is time.
-    pub fn poll(&mut self, pressed: &[u8], held: &[u8], now: Instant) -> Option<u8> {
-        let repeats = |vk: u8| vk == VK_BACKSPACE || typed(vk, false).is_some();
-        if let Some(&vk) = pressed.iter().rev().find(|&&vk| repeats(vk)) {
-            self.key = Some((vk, now + REPEAT_AFTER));
-            return None;
-        }
-        let (vk, next) = self.key?;
-        if !held.contains(&vk) {
-            self.key = None;
-            return None;
-        }
-        if now < next {
-            return None;
-        }
-        self.key = Some((vk, now + REPEAT_EVERY));
-        Some(vk)
-    }
-}
-
 /// The size of the search box's text.
 const SEARCH_TEXT: f32 = 22.0;
 
-/// Where the search box's text starts, and how wide it may be.
-fn search_text() -> (f32, f32) {
-    let left = BUTTON.x + BUTTON.width + 14.0;
-    (left, SEARCH.x + SEARCH.width - left - 24.0)
+impl Layout {
+    /// Where the search box's text starts, and how wide it may be.
+    fn search_text(&self) -> (f32, f32) {
+        let left = self.button.x + self.button.width + 14.0;
+        (left, self.search.x + self.search.width - left - 24.0)
+    }
 }
 
 /// Searches for penguins: one picked at random the first time PengTube opens, and each time the
@@ -1030,33 +1106,38 @@ mod tests {
     fn a_video_that_cannot_play_says_so_in_its_place_until_another_plays() {
         let mut app = app_with(5);
         app.play(1);
-        let backdrop = draw::canvas(SCREEN.0, SCREEN.1, [15, 15, 15, 255]);
         // Whether anything is drawn where the video goes.
         let says = |app: &App| {
-            let page = app.draw(&backdrop, None, None);
-            let row = SCREEN.0 as usize * 4;
-            let (top, bottom) = (VIDEO_AT.1 as usize, (VIDEO_AT.1 + VIDEO.1) as usize);
-            let place = page.rgba[top * row..bottom * row].as_chunks::<4>().0;
-            place.iter().any(|p| *p != [15, 15, 15, 255])
+            let (page, layout) = (page(app), app.layout());
+            let ((left, top), (width, height)) = (layout.video_at, layout.video);
+            let mut rows = top..top + height;
+            rows.any(|y| (left..left + width).any(|x| page.at(x.into(), y.into()) != BLANK))
         };
-        let id = app.playing.clone().unwrap();
-        app.turned = true;
-        app.fail("another");
-        assert_eq!(
-            (app.failed, app.turned),
-            (false, true),
-            "one no longer playing"
-        );
-        assert!(!says(&app), "nothing while it plays");
-        app.fail(&id);
-        assert_eq!((app.failed, app.turned), (true, false));
-        assert!(says(&app), "it says so");
-        for press in [nav::PAUSE, nav::TURN] {
-            assert_eq!(app.press(press), Action::None);
+        for hold in [Hold::Upright, Hold::Side] {
+            app.rotate(hold);
+            app.play(1);
+            let id = app.playing.clone().unwrap();
+            let shown = app.view();
+            app.fail("another");
+            assert_eq!(app.view(), shown, "{hold:?}: one no longer playing");
+            assert!(!says(&app), "{hold:?}: nothing while it plays");
+            app.fail(&id);
+            assert_eq!(app.view(), View::Page(hold));
+            assert!(says(&app), "{hold:?}: it says so");
+            for press in [nav::PAUSE, nav::FILL] {
+                assert_eq!(app.press(press), Action::None);
+            }
+            assert_eq!((app.paused, app.view()), (false, View::Page(hold)));
+            app.play(2);
+            assert!(!says(&app), "{hold:?}: gone with the next");
         }
-        assert_eq!((app.paused, app.turned), (false, false));
-        app.play(2);
-        assert!(!says(&app), "gone with the next");
+    }
+
+    const BLANK: [u8; 4] = [15, 15, 15, 255];
+
+    fn page(app: &App) -> Art {
+        let (width, height) = app.layout().screen;
+        app.draw(&draw::canvas(width, height, BLANK), None, None)
     }
 
     fn app_with(rows: usize) -> App {
@@ -1340,7 +1421,7 @@ mod tests {
                 |app| {
                     app.play(0);
                     app.slide = true;
-                    app.turned = true;
+                    app.rotate(Hold::Side);
                 },
                 false,
             ),
@@ -1552,9 +1633,6 @@ mod tests {
 
     #[test]
     fn typing_edits_the_search_until_enter_or_escape() {
-        let type_keys = |app: &mut App, keys: &[(u8, bool)]| {
-            keys.iter().map(|&(vk, shift)| app.key(vk, shift)).last()
-        };
         let mut app = app_with(3);
         app.spot = SEARCH_SPOT;
         app.press(nav::ACCEPT);
@@ -1563,31 +1641,23 @@ mod tests {
             Some("penguins"),
             "starts from the search"
         );
-        let keys = [
-            (VK_BACKSPACE, false),
-            (b'S', true),
-            (VK_SPACE, false),
-            (b'1', true),
-        ];
-        type_keys(&mut app, &keys);
+        app.key(VK_BACKSPACE);
+        app.write("S !");
         assert_eq!(app.typing.as_deref(), Some("penguinS !"));
         assert_eq!(
             app.press(nav::DOWN),
             Action::None,
             "the arrows wait while typing"
         );
-        assert_eq!(
-            app.key(VK_ENTER, false),
-            Action::Search("penguinS !".into())
-        );
+        assert_eq!(app.key(VK_ENTER), Action::Search("penguinS !".into()));
         assert_eq!(
             (app.typing.as_deref(), app.query.as_str()),
             (None, "penguinS !")
         );
 
         app.press(nav::ACCEPT);
-        type_keys(&mut app, &[(b'X', false)]);
-        app.key(VK_ESCAPE, false);
+        app.write("x");
+        app.key(VK_ESCAPE);
         assert_eq!(
             (app.typing.as_deref(), app.query.as_str()),
             (None, "penguinS !"),
@@ -1610,7 +1680,7 @@ mod tests {
             let mut app = app_with(3);
             app.spot = SEARCH_SPOT;
             app.press(nav::ACCEPT);
-            app.key(b'X', false);
+            app.write("x");
             assert_eq!(app.press(press), want, "{name}");
             assert_eq!(
                 (app.typing.as_deref(), app.query.as_str()),
@@ -1640,11 +1710,7 @@ mod tests {
             Some(LONGEST)
         );
         assert!(!app.paste("more"), "full");
-        assert_eq!(
-            app.key(b'A', false),
-            Action::None,
-            "typing stops at the longest too"
-        );
+        assert!(!app.write("a"), "typing stops at the longest too");
         app.chord(VK_BACKSPACE);
         app.paste("one\ntwo\u{1b}three");
         assert_eq!(app.typing.as_deref(), Some("one two three"));
@@ -1658,176 +1724,241 @@ mod tests {
         app.press(nav::ACCEPT);
         app.chord(VK_BACKSPACE);
         app.paste(&link);
-        let (_, room) = search_text();
-        let shown = tail(SEARCH_TEXT, &format!("{link}|"), room);
+        let (font, (_, room)) = (draw::regular(Hold::Upright), UPRIGHT.search_text());
+        let shown = tail(font, SEARCH_TEXT, &format!("{link}|"), room);
         assert!(shown.ends_with("xx|") && shown.len() < 60, "{shown}");
-        assert_eq!(app.key(VK_ENTER, false), Action::Search(link.clone()));
+        assert_eq!(app.key(VK_ENTER), Action::Search(link.clone()));
         assert!(short_link(&link).starts_with("youtube.com/playlist?list=xx"));
         assert!(short_link(&link).chars().count() <= 120);
         assert_eq!(short_link("penguins"), "penguins");
-        app.draw(&draw::canvas(SCREEN.0, SCREEN.1, [0; 4]), None, None);
+        page(&app);
     }
 
     #[test]
-    fn keys_type_what_a_us_keyboard_does() {
-        let cases = [
-            ('a', 0x41, false),
-            ('A', 0x41, true),
-            ('7', 0x37, false),
-            ('&', 0x37, true),
-            ('-', 0xbd, false),
-            ('?', 0xbf, true),
-            ('/', 0xbf, false),
-            (':', 0xba, true),
-            ('=', 0xbb, false),
-            ('@', b'2', true),
-            ('#', b'3', true),
-            ('%', b'5', true),
-            (' ', VK_SPACE, false),
-        ];
-        for (want, vk, shift) in cases {
-            assert_eq!(typed(vk, shift), Some(want), "{vk:#x} shift {shift}");
-        }
-        assert_eq!(typed(0x70, false), None, "F1 types nothing");
-    }
-
-    #[test]
-    fn a_held_key_types_again_after_a_moment_and_then_often() {
-        let start = Instant::now();
-        let ms = |n| start + Duration::from_millis(n);
-        let a = 0x41;
-        let mut repeat = Repeat::default();
-        // (time, just pressed, held, typed again)
-        let steps: [(u64, &[u8], &[u8], Option<u8>); 7] = [
-            (0, &[a], &[a], None),
-            (300, &[], &[a], None),
-            (450, &[], &[a], Some(a)),
-            (460, &[], &[a], None),
-            (485, &[], &[a], Some(a)),
-            (500, &[VK_BACKSPACE], &[a, VK_BACKSPACE], None),
-            (950, &[], &[a, VK_BACKSPACE], Some(VK_BACKSPACE)),
-        ];
-        for (n, (at, pressed, held, want)) in steps.into_iter().enumerate() {
-            assert_eq!(repeat.poll(pressed, held, ms(at)), want, "step {n}");
-        }
-        assert_eq!(
-            repeat.poll(&[], &[a], ms(2000)),
-            None,
-            "let go of, it stops"
-        );
-        assert_eq!(repeat.poll(&[], &[a], ms(3000)), None, "and stays stopped");
-        let mut enter = Repeat::default();
-        enter.poll(&[VK_ENTER], &[VK_ENTER], ms(0));
-        assert_eq!(
-            enter.poll(&[], &[VK_ENTER], ms(1000)),
-            None,
-            "enter does not repeat"
-        );
+    fn what_plays_fills_the_screen_once_the_phone_is_on_its_side() {
+        let (upright, side) = (View::Page(Hold::Upright), View::Page(Hold::Side));
+        let mut app = app_with(5);
+        assert_eq!(app.view(), upright);
+        app.rotate(Hold::Side);
+        assert_eq!(app.view(), side, "nothing plays: the page");
+        app.play(0);
+        assert_eq!(app.view(), View::Full, "chosen on its side");
+        app.rotate(Hold::Upright);
+        assert_eq!(app.view(), upright);
+        app.rotate(Hold::Side);
+        assert_eq!(app.view(), View::Full, "turned while it plays");
+        app.press(nav::BACK);
+        assert_eq!(app.view(), side, "back to the page");
+        app.rotate(Hold::Upright);
+        app.rotate(Hold::Side);
+        assert_eq!(app.view(), View::Full, "turned again");
     }
 
     #[test]
     fn while_the_video_fills_the_screen_only_back_does_anything() {
         let cases = [
-            ("up", nav::UP, Action::None, true),
-            ("down", nav::DOWN, Action::None, true),
-            ("accept", nav::ACCEPT, Action::None, true),
-            ("back turns it back", nav::BACK, Action::Turn, false),
+            ("up", nav::UP, Action::None, View::Full),
+            ("down", nav::DOWN, Action::None, View::Full),
+            ("left", nav::LEFT, Action::None, View::Full),
+            ("accept", nav::ACCEPT, Action::None, View::Full),
+            (
+                "back to its place",
+                nav::BACK,
+                Action::Fill,
+                View::Page(Hold::Side),
+            ),
         ];
-        for (name, press, want, turned) in cases {
+        for (name, press, want, view) in cases {
             let mut app = app_with(5);
             app.spot = FIRST_ROW + 1;
             app.play(1);
-            app.turned = true;
+            app.rotate(Hold::Side);
             assert_eq!(app.press(press), want, "{name}");
-            assert_eq!(app.turned, turned, "{name}: turned after");
+            assert_eq!(app.view(), view, "{name}: shown after");
             assert_eq!(app.spot, FIRST_ROW + 1, "{name}: the highlight stays");
         }
     }
 
     #[test]
-    fn x_pauses_and_y_turns_on_the_controller_as_space_and_r_do() {
+    fn x_pauses_and_y_fills_the_screen_only_on_its_side() {
+        let (upright, side) = (View::Page(Hold::Upright), View::Page(Hold::Side));
+        let (up, turned) = (Hold::Upright, Hold::Side);
+        // (name, held, filling the screen, press, asked, paused after, shown after)
         let cases = [
-            ("x pauses", false, nav::PAUSE, Action::Pause, (true, false)),
-            ("y turns", false, nav::TURN, Action::Turn, (false, true)),
+            ("x", up, true, nav::PAUSE, Action::Pause, true, upright),
+            ("y", up, true, nav::FILL, Action::None, false, upright),
             (
-                "x pauses full screen",
+                "x on its side",
+                turned,
                 true,
                 nav::PAUSE,
                 Action::Pause,
-                (true, true),
+                true,
+                View::Full,
             ),
             (
-                "y turns back",
+                "y to its place",
+                turned,
                 true,
-                nav::TURN,
-                Action::Turn,
-                (false, false),
+                nav::FILL,
+                Action::Fill,
+                false,
+                side,
+            ),
+            (
+                "y to fill",
+                turned,
+                false,
+                nav::FILL,
+                Action::Fill,
+                false,
+                View::Full,
             ),
         ];
-        for (name, turned, press, want, after) in cases {
+        for (name, hold, full, press, want, paused, view) in cases {
             let mut app = app_with(2);
-            app.turned = turned;
+            app.rotate(hold);
             assert_eq!(app.press(press), Action::None, "{name}: nothing playing");
             app.play(0);
-            app.turned = turned;
+            app.full = full;
             assert_eq!(app.press(press), want, "{name}");
-            assert_eq!((app.paused, app.turned), after, "{name}");
+            assert_eq!((app.paused, app.view()), (paused, view), "{name}");
         }
     }
 
     #[test]
-    fn space_pauses_and_r_turns_only_what_plays() {
+    fn on_its_side_left_and_right_go_between_the_feed_and_what_is_beside_it() {
+        let last = CONTROL_ORDER.len() - 1;
+        // (name, playing, highlight, control, press, highlight after)
         let cases = [
-            ("space", VK_SPACE, Action::Pause),
-            ("r", VK_R, Action::Turn),
+            ("volume", false, VOLUME_SPOT, 0, nav::RIGHT, FIRST_ROW + 2),
+            ("search", false, SEARCH_SPOT, 0, nav::RIGHT, FIRST_ROW + 2),
+            (
+                "last control",
+                true,
+                CONTROLS_SPOT,
+                last,
+                nav::RIGHT,
+                FIRST_ROW + 2,
+            ),
+            (
+                "between controls",
+                true,
+                CONTROLS_SPOT,
+                0,
+                nav::RIGHT,
+                CONTROLS_SPOT,
+            ),
+            (
+                "between switches",
+                false,
+                BACKGROUND_SPOT,
+                0,
+                nav::RIGHT,
+                AUTOPLAY_SPOT,
+            ),
+            ("row", false, FIRST_ROW + 4, 0, nav::LEFT, SEARCH_SPOT),
+            (
+                "row while playing",
+                true,
+                FIRST_ROW + 4,
+                0,
+                nav::LEFT,
+                CONTROLS_SPOT,
+            ),
         ];
-        for (name, vk, want) in cases {
-            let mut app = app_with(2);
-            assert_eq!(app.key(vk, false), Action::None, "{name}: nothing playing");
-            app.play(0);
-            assert_eq!(app.key(vk, false), want, "{name}");
-            assert_eq!(
-                (app.paused, app.turned),
-                (vk == VK_SPACE, vk == VK_R),
-                "{name}"
-            );
+        for (name, playing, spot, control, press, want) in cases {
+            let mut app = app_with(20);
+            app.rotate(Hold::Side);
+            if playing {
+                app.play(0);
+                app.full = false;
+            }
+            (app.top, app.spot, app.control) = (2, spot, control);
+            assert_eq!(app.press(press), Action::Redraw, "{name}");
+            assert_eq!((app.spot, app.top), (want, 2), "{name}: the feed stays");
         }
-        let mut typing = app_with(2);
-        typing.play(0);
-        typing.typing = Some(String::new());
-        typing.key(VK_R, false);
-        assert_eq!(
-            typing.typing.as_deref(),
-            Some("r"),
-            "r is typed in the search box"
-        );
+        let mut empty = App::new("penguins".into(), false, true, LOUDEST);
+        empty.rotate(Hold::Side);
+        assert_eq!(empty.press(nav::RIGHT), Action::None, "no feed to go to");
+        let mut upright = app_with(5);
+        upright.spot = FIRST_ROW + 1;
+        assert_eq!(upright.press(nav::LEFT), Action::None, "upright, nothing");
+    }
+
+    #[test]
+    fn each_layout_fits_its_screen_without_one_thing_over_another() {
+        for layout in [&UPRIGHT, &SIDE] {
+            let hold = layout.hold;
+            let place = |(x, y): (u32, u32), (w, h): (u32, u32)| {
+                rect(x as f32, y as f32, w as f32, h as f32)
+            };
+            let (x, y, w, h) = layout.title;
+            let feed_height = layout.screen.1 as f32 - layout.feed_top.1;
+            let parts = [
+                layout.header,
+                layout.background,
+                layout.autoplay,
+                layout.volume,
+                layout.search,
+                place((x, y), (w, h)),
+                place(layout.video_at, layout.video),
+                layout.controls,
+                rect(layout.feed.0, layout.feed_top.1, layout.feed.1, feed_height),
+            ];
+            for (n, a) in parts.iter().enumerate() {
+                let (right, bottom) = (a.x + a.width, a.y + a.height);
+                let (wide, high) = (layout.screen.0 as f32, layout.screen.1 as f32);
+                assert!(
+                    a.x >= 0.0 && a.y >= 0.0 && right <= wide && bottom <= high,
+                    "{hold:?}: {n} is on the screen"
+                );
+                for (m, b) in parts.iter().enumerate().skip(n + 1) {
+                    let apart = right <= b.x
+                        || b.x + b.width <= a.x
+                        || bottom <= b.y
+                        || b.y + b.height <= a.y;
+                    assert!(apart, "{hold:?}: {n} and {m}");
+                }
+            }
+            for (name, (width, height)) in [("video", layout.video), ("thumb", layout.thumb)] {
+                // As the phone shows it.
+                let shape = width as f32 / (height as f32 * hold.squeeze());
+                assert!(
+                    (shape - 16.0 / 9.0).abs() < 0.03,
+                    "{hold:?}: {name} {shape}"
+                );
+            }
+        }
     }
 
     #[test]
     fn the_screen_draws_with_and_without_a_video() {
-        let backdrop = draw::canvas(SCREEN.0, SCREEN.1, [15, 15, 15, 255]);
         let mut app = app_with(12);
-        let still = app.draw(&backdrop, None, None);
+        let still = page(&app);
         app.play(0);
-        let playing = app.draw(&backdrop, None, None);
+        let playing = page(&app);
         let mut short = app_with(2);
-        let done = short.draw(&backdrop, None, None);
+        let done = page(&short);
         short.loading = true;
-        let loading = short.draw(&backdrop, None, None);
+        let loading = page(&short);
         assert!(
             done.rgba != loading.rgba,
             "a row under the feed says more are loading"
         );
         let mut slider = app_with(2);
         slider.spot = VOLUME_SPOT;
-        let highlighted = slider.draw(&backdrop, None, None);
+        let highlighted = page(&slider);
         slider.slide = true;
-        let taken = slider.draw(&backdrop, None, None);
+        let taken = page(&slider);
         // Taken, the knob's ring stands in for the outline: the outline's left end goes, and the
         // ring shows above the knob, under where the outline's top runs.
         let red =
             |art: &Art, x: f32, y: f32| art.rgba[((y as u32 * art.width + x as u32) * 4) as usize];
-        let (rect, middle) = (VOLUME_SLIDER, VOLUME_SLIDER.y + VOLUME_SLIDER.height / 2.0);
+        let (rect, middle) = (
+            UPRIGHT.volume,
+            UPRIGHT.volume.y + UPRIGHT.volume.height / 2.0,
+        );
         assert!(
             red(&highlighted, rect.x + 1.0, middle) > 200,
             "highlighted has an outline"
@@ -1842,7 +1973,7 @@ mod tests {
         };
         assert!(!ring(&highlighted), "highlighted has no ring");
         assert!(ring(&taken), "taken rings the knob");
-        assert_eq!(still.rgba.len(), (SCREEN.0 * SCREEN.1 * 4) as usize);
+        assert_eq!(still.rgba.len(), 512 * 1024 * 4);
         assert_ne!(still.rgba, playing.rgba, "the feed moves under the video");
         let penguins = penguins();
         assert!(penguins.len() >= 100, "at least a hundred penguin searches");
@@ -1850,10 +1981,12 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), penguins.len(), "every penguin search differs");
-        let room = search_text().1;
-        for search in penguins {
-            let width = draw::width(draw::regular(), SEARCH_TEXT, search);
-            assert!(width <= room, "{search} fits the search box");
+        for layout in [&UPRIGHT, &SIDE] {
+            let (font, room) = (draw::regular(layout.hold), layout.search_text().1);
+            for search in &penguins {
+                let width = draw::width(font, SEARCH_TEXT * layout.tall, search);
+                assert!(width <= room, "{:?}: {search} fits", layout.hold);
+            }
         }
     }
 }

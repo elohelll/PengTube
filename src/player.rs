@@ -5,16 +5,16 @@
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use pengvin_mod::screens::ScreenPoint;
-use pengvin_mod::{Host, LogLevel};
+use pengvin_kit::prelude::*;
 
-use crate::ui::{RED, SCREEN, VIDEO, VIDEO_AT};
-use crate::{glyph, home, launch, loading};
+use crate::draw::Hold;
+use crate::ui::{RED, VIDEO, View};
+use crate::{glyph, launch, loading, screen};
 
 /// Frames a second.
 const FPS: u32 = 30;
@@ -54,12 +54,13 @@ pub struct Player {
     stop: Arc<AtomicBool>,
     pub paused: Arc<AtomicBool>,
     pub shown: Arc<AtomicBool>,
-    pub turned: Arc<AtomicBool>,
+    view: Arc<AtomicU8>,
     /// How loud the sound plays, from 0 to 1, as the bits of an `f32`.
     pub volume: Arc<AtomicU32>,
     /// The second of the video showing, as the bits of an `f64`.
     position: Arc<AtomicU64>,
     found: Arc<Mutex<Option<Stream>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for Player {
@@ -74,7 +75,8 @@ struct Flags {
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     shown: Arc<AtomicBool>,
-    turned: Arc<AtomicBool>,
+    /// How the video shows, as [`VIEWS`] has it.
+    view: Arc<AtomicU8>,
     volume: Arc<AtomicU32>,
     position: Arc<AtomicU64>,
     found: Arc<Mutex<Option<Stream>>>,
@@ -91,8 +93,8 @@ impl Flags {
         self.paused.load(Ordering::Acquire)
     }
 
-    fn turned(&self) -> bool {
-        self.turned.load(Ordering::Acquire)
+    fn view(&self) -> View {
+        VIEWS[usize::from(self.view.load(Ordering::Acquire)) % VIEWS.len()]
     }
 
     fn shown(&self) -> bool {
@@ -104,6 +106,17 @@ impl Flags {
     }
 }
 
+/// The ways a video can show, numbered for a player's threads.
+const VIEWS: [View; 3] = [
+    View::Page(Hold::Upright),
+    View::Page(Hold::Side),
+    View::Full,
+];
+
+fn number(view: View) -> u8 {
+    VIEWS.iter().position(|&v| v == view).unwrap_or(0) as u8
+}
+
 /// The sound played so far, in samples of one channel, for the pictures to follow.
 struct Clock {
     written: AtomicU64,
@@ -112,30 +125,35 @@ struct Clock {
 }
 
 impl Player {
-    /// Starts playing `video`. `screen` paints the picture, `turned` to fill the screen. `volume`,
-    /// from 0 to 1, is how loud. `ended` is called when it is over without being stopped: true if it
-    /// played to its end, false if it could not be played.
+    /// Has the video show as `view` from the next frame.
+    pub fn show_as(&self, view: View) {
+        self.view.store(number(view), Ordering::Release);
+    }
+
+    /// Starts playing `video`, showing as `view`. `volume`,
+    /// from 0 to 1, is how loud. `ended` is called when it is over without being
+    /// stopped: true if it played to its end, false if it could not be played.
     pub fn start(
-        screen: u64,
         video: Video,
-        turned: bool,
+        view: View,
         volume: f32,
         ended: Box<dyn FnOnce(bool) + Send>,
     ) -> Player {
-        let player = Player {
+        let mut player = Player {
             stop: Arc::new(AtomicBool::new(false)),
             paused: Arc::new(AtomicBool::new(false)),
             shown: Arc::new(AtomicBool::new(true)),
-            turned: Arc::new(AtomicBool::new(turned)),
+            view: Arc::new(AtomicU8::new(number(view))),
             volume: Arc::new(AtomicU32::new(volume.to_bits())),
             position: Arc::new(AtomicU64::new(video.from.to_bits())),
             found: Arc::new(Mutex::new(video.found.clone())),
+            thread: None,
         };
         let flags = Flags {
             stop: Arc::clone(&player.stop),
             paused: Arc::clone(&player.paused),
             shown: Arc::clone(&player.shown),
-            turned: Arc::clone(&player.turned),
+            view: Arc::clone(&player.view),
             volume: Arc::clone(&player.volume),
             position: Arc::clone(&player.position),
             found: Arc::clone(&player.found),
@@ -148,26 +166,49 @@ impl Player {
                     return;
                 };
                 let what = video.what.clone();
-                match play(session, screen, video, &flags) {
+                match play(session, video, &flags) {
                     _ if flags.stopped() => {}
                     Ok(true) => ended(true),
                     Ok(false) => {}
                     Err(e) => {
-                        session.log(
-                            LogLevel::Info,
-                            &format!("PengTube: cannot play {what}: {e}"),
-                        );
+                        crate::log(LogLevel::Warn, &format!("cannot play {what}: {e}"));
                         ended(false);
                     }
                 }
             });
-        if let (Err(e), Some(session)) = (spawned, crate::session()) {
-            session.log(
-                LogLevel::Info,
-                &format!("PengTube: cannot start the player: {e}"),
-            );
+        match spawned {
+            Ok(thread) => player.thread = Some(thread),
+            Err(e) => {
+                crate::log(LogLevel::Error, &format!("cannot start the player: {e}"));
+            }
         }
         player
+    }
+
+    /// Stops the video, and waits a moment for its threads to end.
+    pub fn end(mut self) {
+        self.stop.store(true, Ordering::Release);
+        let until = Instant::now() + Duration::from_millis(250);
+        if let Some(thread) = self.thread.take() {
+            while !thread.is_finished() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    /// One that plays nothing.
+    #[cfg(test)]
+    pub fn silent() -> Player {
+        Player {
+            stop: Arc::default(),
+            paused: Arc::default(),
+            shown: Arc::default(),
+            view: Arc::default(),
+            volume: Arc::default(),
+            position: Arc::default(),
+            found: Arc::default(),
+            thread: None,
+        }
     }
 
     /// The second of the video showing.
@@ -224,7 +265,7 @@ fn find(what: &str, route: &Route) -> Result<Stream, String> {
     }
     #[rustfmt::skip]
     ask.extend(["--print", "urls", "--print", "%(http_headers.User-Agent)s", "--", &target]);
-    let mut found = launch::run("yt-dlp", &ask, true, None, 0)?;
+    let mut found = launch::yt_dlp(&ask)?;
     let errors = log_lines("yt-dlp", found.errors, 20);
     let mut said = String::new();
     found
@@ -254,13 +295,10 @@ fn stream_from(said: &str) -> Option<Stream> {
 /// too, unlogged: a program whose messages go unread is stopped.
 fn log_lines(name: &'static str, from: File, most: usize) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let Some(session) = crate::session() else {
-            return;
-        };
         let lines = BufReader::new(from).lines().map_while(Result::ok);
         for (n, line) in lines.enumerate() {
             if n < most {
-                session.log(LogLevel::Info, &format!("PengTube: {name}: {line}"));
+                crate::log(LogLevel::Info, &format!("{name}: {line}"));
             }
         }
     })
@@ -268,8 +306,8 @@ fn log_lines(name: &'static str, from: File, most: usize) -> std::thread::JoinHa
 
 /// Plays `video` until it ends or is stopped, from where it was found or else by each of [`ROUTES`]
 /// in turn until one plays. Whether it played.
-fn play(session: &'static Host, screen: u64, video: Video, flags: &Flags) -> Result<bool, String> {
-    let mut picture = Picture::new(session, screen, flags.painter);
+fn play(session: &'static Host, video: Video, flags: &Flags) -> Result<bool, String> {
+    let mut picture = Picture::new(session, flags.painter);
     let mut loading = Loading::new();
     let known = video.found.iter().map(|found| Way::Known(found.clone()));
     let mut played = Ok(false);
@@ -281,7 +319,7 @@ fn play(session: &'static Host, screen: u64, video: Video, flags: &Flags) -> Res
         // One that does not play is not started from again.
         *flags.found.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let why = played.as_ref().err().map_or("nothing came", |e| e);
-        session.log(LogLevel::Info, &format!("PengTube: did not play: {why}"));
+        crate::log(LogLevel::Warn, &format!("did not play: {why}"));
         played = Err(why.to_string());
     }
     // A frame painted after PengTube closed would stay; the last word is to paint nothing.
@@ -303,7 +341,6 @@ fn play_by(
     loading: &mut Loading,
     flags: &Flags,
 ) -> Result<bool, String> {
-    let session = picture.session;
     // Finding the video and starting ffmpeg take a moment, longer on a slow connection: they go
     // on beside the loading picture, which shows from the start.
     let (send, ready) = std::sync::mpsc::channel();
@@ -312,7 +349,7 @@ fn play_by(
         .name("pengtube-open".into())
         .spawn(move || {
             let (what, from, flags) = side;
-            let _ = send.send(open(session, &what, way, from, &flags));
+            let _ = send.send(open(&what, way, from, &flags));
         })
         .map_err(|e| e.to_string())?;
     let opened = loop {
@@ -364,17 +401,11 @@ fn play_by(
 
 /// Finds `what` by `way`, and starts ffmpeg decoding it from `from` seconds
 /// on: its picture and its sound. `None` if the player stopped meanwhile.
-fn open(
-    session: &Host,
-    what: &str,
-    way: Way,
-    from: f64,
-    flags: &Flags,
-) -> Result<Option<(File, File)>, String> {
+fn open(what: &str, way: Way, from: f64, flags: &Flags) -> Result<Option<(File, File)>, String> {
     let found = match way {
         Way::Known(found) => found,
         Way::Ask(route) => {
-            session.log(LogLevel::Info, &format!("PengTube: finding {what}"));
+            crate::log(LogLevel::Info, &format!("finding {what}"));
             find(what, route)?
         }
     };
@@ -382,10 +413,7 @@ fn open(
     if flags.stopped() {
         return Ok(None);
     }
-    session.log(
-        LogLevel::Info,
-        &format!("PengTube: playing from {from:.1}s"),
-    );
+    crate::log(LogLevel::Info, &format!("playing from {from:.1}s"));
     let scale = format!("fps={FPS},scale={}:{}", VIDEO.0, VIDEO.1);
     let (rate, channels) = (RATE.to_string(), CHANNELS.to_string());
     let from = format!("{:.3}", from.max(0.0));
@@ -453,9 +481,9 @@ impl Ahead {
 fn feed_sound(session: &Host, from: Ahead, clock: &Clock, flags: &Flags) {
     let mut volume = flags.volume();
     let Some(stream) = session.audio().stream_open(RATE, CHANNELS, volume) else {
-        session.log(
-            LogLevel::Info,
-            "PengTube: PengVIn gave no audio stream; playing without sound",
+        crate::log(
+            LogLevel::Warn,
+            "PengVIn gave no audio stream; playing without sound",
         );
         return;
     };
@@ -463,8 +491,11 @@ fn feed_sound(session: &Host, from: Ahead, clock: &Clock, flags: &Flags) {
     let ahead = (AHEAD.as_secs_f64() * f64::from(RATE)) as usize * usize::from(CHANNELS);
     let mut samples = Vec::with_capacity(SOUND_CHUNK / 4);
     while !flags.stopped() {
-        let Ok(bytes) = from.chunks.recv() else {
-            break;
+        // A stop does not wait for the network.
+        let bytes = match from.chunks.recv_timeout(Duration::from_millis(50)) {
+            Ok(bytes) => bytes,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
         };
         samples.clear();
         samples.extend(
@@ -540,49 +571,34 @@ fn newest(painter: u64) -> Option<std::sync::MutexGuard<'static, u64>> {
 /// The video's place on the phone, as one player paints it.
 struct Picture {
     session: &'static Host,
-    screen: u64,
     painter: u64,
-    when: Vec<ScreenPoint>,
-    turned: Vec<u8>,
+    fitted: Vec<u8>,
     /// Whether something may be on the screen that this player is to take away.
     on: bool,
 }
 
 impl Picture {
-    fn new(session: &'static Host, screen: u64, painter: u64) -> Picture {
+    fn new(session: &'static Host, painter: u64) -> Picture {
         Picture {
             session,
-            screen,
             painter,
-            when: home::points(),
-            turned: Vec::new(),
+            fitted: Vec::new(),
             // The player before may have left a picture.
             on: true,
         }
     }
 
-    /// Paints `frame`, the video's size: at its place under the search, or turned to fill the
-    /// screen. Nothing if a newer player paints.
-    fn paint(&mut self, frame: &[u8], turn: bool) {
+    /// Paints `frame`, [`VIDEO`]'s size, as large as it is in `view`. Nothing if a newer player
+    /// paints.
+    fn paint(&mut self, frame: &[u8], view: View) {
         let Some(_painting) = newest(self.painter) else {
             return;
         };
-        let screens = self.session.screens();
-        if turn {
-            turn_to_fill(frame, VIDEO, &mut self.turned);
-            let rect = (0, 0, SCREEN.0, SCREEN.1);
-            screens.paint_when(
-                self.screen,
-                0,
-                rect,
-                &self.turned,
-                0,
-                &self.when,
-                home::NEEDED,
-            );
+        if view.video() == VIDEO {
+            screen::video(frame, view);
         } else {
-            let rect = (VIDEO_AT.0, VIDEO_AT.1, VIDEO.0, VIDEO.1);
-            screens.paint_when(self.screen, 0, rect, frame, 0, &self.when, home::NEEDED);
+            stretch(frame, VIDEO, view.video(), &mut self.fitted);
+            screen::video(&self.fitted, view);
         }
         self.on = true;
     }
@@ -592,9 +608,7 @@ impl Picture {
         let Some(_painting) = newest(self.painter) else {
             return;
         };
-        self.session
-            .screens()
-            .paint(self.screen, 0, (0, 0, 1, 1), &[]);
+        screen::no_video();
         self.on = false;
     }
 }
@@ -635,12 +649,12 @@ impl Loading {
         self.frame.clear();
         self.frame.extend_from_slice(spun);
         glyph::draw_flash(&mut self.frame, VIDEO, now);
-        picture.paint(&self.frame, flags.turned());
+        picture.paint(&self.frame, flags.view());
     }
 }
 
 /// Paints each decoded frame when the sound reaches it, skipping frames that are already late,
-/// with a bar of how much has played unless turned to fill the screen, and the glyph of a press
+/// with a bar of how much has played unless it fills the screen, and the glyph of a press
 /// over it. The loading picture shows until the first. How many frames came.
 fn show_pictures(
     picture: &mut Picture,
@@ -654,35 +668,42 @@ fn show_pictures(
     let begun = Instant::now();
     let mut index = 0u64;
     let mut composed = Vec::new();
-    // The frame last painted, when it is due, and whether it was painted turned.
-    let mut last: Option<(Vec<u8>, f64, bool)> = None;
+    // The frame last painted, when it is due, and how it was shown.
+    let mut last: Option<(Vec<u8>, f64, View)> = None;
     // Whether the frame on the screen has a press's glyph over it, and when it was painted.
     let mut flashed = false;
     let mut repainted = Instant::now();
     // Paints a frame with the bar and the glyph of the last press; whether the glyph showed.
-    let mut paint = |picture: &mut Picture, frame: &[u8], due: f64, turn: bool| {
+    let mut paint = |picture: &mut Picture, frame: &[u8], due: f64, view: View| {
         composed.clear();
         composed.extend_from_slice(frame);
         if let Some(length) = length
             && length > 0.0
-            && !turn
+            && view != View::Full
         {
             progress(&mut composed, VIDEO, (start + due) / length);
         }
         let flashed = glyph::draw_flash(&mut composed, VIDEO, Instant::now());
-        picture.paint(&composed, turn);
+        picture.paint(&composed, view);
         flashed
     };
     while !flags.stopped() {
         let frame = loop {
-            if loading.done {
-                break from.chunks.recv().ok();
-            }
             match from.chunks.recv_timeout(loading::EVERY) {
                 Ok(frame) => break Some(frame),
                 Err(RecvTimeoutError::Disconnected) => break None,
                 Err(RecvTimeoutError::Timeout) if flags.stopped() => break None,
-                Err(RecvTimeoutError::Timeout) => loading.show(picture, flags),
+                Err(RecvTimeoutError::Timeout) => {
+                    loading.show(picture, flags);
+                    // While the next frame is awaited, the last one still turns with the phone.
+                    if let Some((frame, due, was)) = last.as_mut()
+                        && flags.shown()
+                        && *was != flags.view()
+                    {
+                        *was = flags.view();
+                        flashed = paint(picture, frame, *due, *was);
+                    }
+                }
             }
         };
         let Some(frame) = frame else {
@@ -698,7 +719,7 @@ fn show_pictures(
                 // While paused, the frame on the screen goes when PengTube is put away and comes
                 // back with it, turns as the video does, and a press's glyph comes and goes over it.
                 let now = Instant::now();
-                let turn = flags.turned();
+                let view = flags.view();
                 if !flags.shown() {
                     if picture.on {
                         picture.clear();
@@ -706,10 +727,10 @@ fn show_pictures(
                 } else if let Some((frame, due, was)) = last.as_mut() {
                     let flashing = (flashed || glyph::showing(now))
                         && now.duration_since(repainted) >= loading::EVERY;
-                    if !picture.on || *was != turn || flashing {
-                        flashed = paint(picture, frame, *due, turn);
+                    if !picture.on || *was != view || flashing {
+                        flashed = paint(picture, frame, *due, view);
                         repainted = now;
-                        *was = turn;
+                        *was = view;
                     }
                 }
                 loading.show(picture, flags);
@@ -736,13 +757,13 @@ fn show_pictures(
                 picture.clear();
             }
         } else if !late {
-            let turn = flags.turned();
-            flashed = paint(picture, &frame, due, turn);
+            let view = flags.view();
+            flashed = paint(picture, &frame, due, view);
             repainted = Instant::now();
             flags
                 .position
                 .store((start + due).to_bits(), Ordering::Release);
-            if let Some((done, ..)) = last.replace((frame, due, turn)) {
+            if let Some((done, ..)) = last.replace((frame, due, view)) {
                 from.give_back(done);
             }
             loading.done = true;
@@ -758,62 +779,53 @@ fn show_pictures(
 const BAR: usize = 5;
 
 /// Draws a bar along the bottom of `frame`, `size` pixels, red as far as `done` of the way across
-/// and grey after.
+/// and gray after.
 fn progress(frame: &mut [u8], size: (u32, u32), done: f64) {
     let (width, height) = (size.0 as usize, size.1 as usize);
     let reached = (done.clamp(0.0, 1.0) * width as f64).round() as usize;
     for y in height.saturating_sub(BAR)..height {
         for x in 0..width {
-            let colour = if x < reached { RED } else { [90, 90, 90, 255] };
+            let color = if x < reached { RED } else { [90, 90, 90, 255] };
             let i = (y * width + x) * 4;
-            frame[i..i + 4].copy_from_slice(&colour);
+            frame[i..i + 4].copy_from_slice(&color);
         }
     }
 }
 
-/// `frame`, `size` pixels as the phone shows them at 16:9, turned a quarter to the right so its
-/// top runs down the screen's right edge, and stretched over the whole screen into `out`.
-/// Where a run of the picture comes from along one side of the frame: the two neighbours
-/// it blends, as offsets, and how far it lies towards the second, out of 256.
-fn samples(screen: usize, frame: usize, stride: usize, reversed: bool) -> Vec<(usize, usize, u32)> {
-    (0..screen)
-        .map(|i| {
-            let i = if reversed { screen - 1 - i } else { i };
-            let at = ((i as f32 + 0.5) * frame as f32 / screen as f32 - 0.5).max(0.0);
-            let first = (at as usize).min(frame - 1);
-            let second = (first + 1).min(frame - 1);
-            let towards = (at.fract() * 256.0).round() as u32;
-            (first * stride, second * stride, towards)
-        })
-        .collect()
+/// Where each of `screen` pixels along one side of the screen comes from along that side of a
+/// frame, `frame` pixels long: the two neighbors it blends, and how far it lies towards the second,
+/// out of 256.
+fn samples(screen: u32, frame: u32) -> impl Iterator<Item = (usize, usize, u32)> {
+    let last = frame as usize - 1;
+    (0..screen).map(move |i| {
+        let at = ((i as f32 + 0.5) * frame as f32 / screen as f32 - 0.5).max(0.0);
+        let first = (at as usize).min(last);
+        let towards = (at.fract() * 256.0).round() as u32;
+        (first, (first + 1).min(last), towards)
+    })
 }
 
-/// Turns a frame a quarter clockwise and stretches it over the whole screen, so its top
-/// runs down the right edge.
-fn turn_to_fill(frame: &[u8], size: (u32, u32), out: &mut Vec<u8>) {
-    let (width, height) = (size.0 as usize, size.1 as usize);
-    let (screen_width, screen_height) = (SCREEN.0 as usize, SCREEN.1 as usize);
-    out.resize(screen_width * screen_height * 4, 0);
-    // Down the screen is along the frame, left to right; leftward is down it.
-    let columns = samples(screen_height, width, 4, false);
-    let rows = samples(screen_width, height, 1, true);
-    // Each line of the screen is a column of the frame: the two columns of the frame either side
-    // of it are mixed once down the frame's whole height, then each pixel along the line mixes
-    // the two rows either side of it from that.
-    let mut mixed: Vec<[u32; 4]> = vec![[0; 4]; height];
-    for (line, &(left, right, across)) in out.chunks_exact_mut(screen_width * 4).zip(&columns) {
-        let stay = 256 - across;
-        for (row, mixed) in frame.chunks_exact(width * 4).zip(&mut mixed) {
-            let (a, b) = (&row[left..left + 4], &row[right..right + 4]);
+/// `frame`, `size` pixels, stretched to `to` pixels into `out`.
+fn stretch(frame: &[u8], size: (u32, u32), to: (u32, u32), out: &mut Vec<u8>) {
+    let (wide, across) = (size.0 as usize * 4, to.0 as usize * 4);
+    out.resize(across * to.1 as usize, 0);
+    let columns: Vec<_> = samples(to.0, size.0).collect();
+    // Each line of the screen is the two rows of the frame either side of it, mixed once, then
+    // each pixel along it the two columns either side.
+    let mut mixed: Vec<[u32; 4]> = vec![[0; 4]; size.0 as usize];
+    let lines = out.chunks_exact_mut(across);
+    for (line, (upper, lower, down)) in lines.zip(samples(to.1, size.1)) {
+        let row = |n: usize| frame[n * wide..][..wide].as_chunks::<4>().0;
+        for ((mixed, a), b) in mixed.iter_mut().zip(row(upper)).zip(row(lower)) {
             for k in 0..4 {
-                mixed[k] = u32::from(a[k]) * stay + u32::from(b[k]) * across;
+                mixed[k] = u32::from(a[k]) * (256 - down) + u32::from(b[k]) * down;
             }
         }
-        for (pixel, &(top, bottom, down)) in line.as_chunks_mut::<4>().0.iter_mut().zip(&rows) {
-            let up = 256 - down;
-            let (upper, lower) = (&mixed[top], &mixed[bottom]);
+        let pixels = line.as_chunks_mut::<4>().0.iter_mut();
+        for (pixel, &(left, right, on)) in pixels.zip(&columns) {
+            let (a, b) = (&mixed[left], &mixed[right]);
             for k in 0..4 {
-                pixel[k] = ((upper[k] * up + lower[k] * down + (1 << 15)) >> 16) as u8;
+                pixel[k] = ((a[k] * (256 - on) + b[k] * on + (1 << 15)) >> 16) as u8;
             }
         }
     }
@@ -899,7 +911,7 @@ mod tests {
 
     #[test]
     fn the_bar_under_the_picture_is_red_as_far_as_it_has_played() {
-        const GREY: [u8; 4] = [90, 90, 90, 255];
+        const GRAY: [u8; 4] = [90, 90, 90, 255];
         const PICTURE: [u8; 4] = [1, 2, 3, 255];
         let size = (10, 8);
         let cases = [
@@ -919,7 +931,7 @@ mod tests {
                     } else if x < red {
                         RED
                     } else {
-                        GREY
+                        GRAY
                     };
                     assert_eq!(frame[i..i + 4], want, "{name}: at {x},{y}");
                 }
@@ -928,66 +940,44 @@ mod tests {
     }
 
     #[test]
-    fn a_turned_frame_fills_the_screen_with_its_top_down_the_right_edge() {
-        let (width, height) = (8u32, 4u32);
-        let mut frame = vec![0u8; (width * height * 4) as usize];
-        let mut mark = |x: u32, y: u32, colour: [u8; 4]| {
-            let i = ((y * width + x) * 4) as usize;
-            frame[i..i + 4].copy_from_slice(&colour);
+    fn a_frame_is_stretched_to_its_corners_and_mixed_between() {
+        let size = (8u32, 4u32);
+        let at = |art: &[u8], wide: u32, x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * wide + x) * 4) as usize;
+            art[i..i + 4].try_into().unwrap()
         };
-        let (red, green, blue, white) = (
-            [255, 0, 0, 255],
-            [0, 255, 0, 255],
-            [0, 0, 255, 255],
-            [255, 255, 255, 255],
-        );
-        mark(0, 0, red);
-        mark(width - 1, 0, green);
-        mark(0, height - 1, blue);
-        mark(width - 1, height - 1, white);
+        // Red goes from left to right and green from top to bottom.
+        let frame: Vec<u8> = (0..size.1)
+            .flat_map(|y| (0..size.0).flat_map(move |x| [x as u8 * 30, y as u8 * 80, 7, 255]))
+            .collect();
         let mut out = Vec::new();
-        turn_to_fill(&frame, (width, height), &mut out);
-        let (sw, sh) = (SCREEN.0 as usize, SCREEN.1 as usize);
-        assert_eq!(out.len(), sw * sh * 4);
-        // Between columns of the frame, the screen's lines mix the two.
-        let mut halves = vec![0u8; (width * height * 4) as usize];
-        for (i, pixel) in halves.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let shade = if i as u32 % width < width / 2 { 0 } else { 255 };
-            pixel.copy_from_slice(&[shade, shade, shade, 255]);
+        for to in [(1024, 512), (480, 238), (4, 2), size] {
+            stretch(&frame, size, to, &mut out);
+            assert_eq!(out.len(), (to.0 * to.1 * 4) as usize, "{to:?}");
+            if to.0 < size.0 {
+                continue;
+            }
+            let (right, bottom) = (to.0 - 1, to.1 - 1);
+            let corners = [
+                ("top left", (0, 0), [0, 0, 7, 255]),
+                ("top right", (right, 0), [210, 0, 7, 255]),
+                ("bottom left", (0, bottom), [0, 240, 7, 255]),
+                ("bottom right", (right, bottom), [210, 240, 7, 255]),
+            ];
+            for (name, (x, y), want) in corners {
+                assert_eq!(at(&out, to.0, x, y), want, "{to:?}: {name}");
+            }
+            let middle = at(&out, to.0, to.0 / 2, to.1 / 2);
+            assert!((100..=120).contains(&middle[0]), "{to:?}: {middle:?}");
         }
-        let mut mixed = Vec::new();
-        turn_to_fill(&halves, (width, height), &mut mixed);
-        let between = mixed[(sh / 2 - 1) * sw * 4];
-        assert!(
-            (100..160).contains(&between),
-            "half way between black and white: {between}"
-        );
-        let pixel =
-            |x: usize, y: usize| <[u8; 4]>::try_from(&out[(y * sw + x) * 4..][..4]).unwrap();
-        let cases = [
-            (
-                "top left of the frame at the top right",
-                pixel(sw - 1, 0),
-                red,
-            ),
-            (
-                "top right of the frame at the bottom right",
-                pixel(sw - 1, sh - 1),
-                green,
-            ),
-            (
-                "bottom left of the frame at the top left",
-                pixel(0, 0),
-                blue,
-            ),
-            (
-                "bottom right of the frame at the bottom left",
-                pixel(0, sh - 1),
-                white,
-            ),
-        ];
-        for (name, got, want) in cases {
-            assert_eq!(got, want, "{name}");
+        stretch(&frame, size, size, &mut out);
+        assert!(out == frame, "at its own size it stays as it is");
+    }
+
+    #[test]
+    fn each_way_a_video_shows_has_its_number() {
+        for view in VIEWS {
+            assert_eq!(VIEWS[usize::from(number(view))], view);
         }
     }
 }

@@ -27,18 +27,18 @@ impl Art {
     }
 }
 
-/// PengTube's icon, sized for the phone's home screen. PengTube's own pictures are built into it,
+/// PengTube's icon at the size it has on the phone's home screen. PengTube's own pictures are built into it,
 /// so nothing beside it can change or lose them.
 pub fn icon() -> Art {
-    resize(&built_in(include_bytes!("../art/icon.png")), SIZE.0, SIZE.1)
+    resize(&built_in(include_bytes!("../icon.png")), SIZE.0, SIZE.1)
 }
 
-/// The ring around PengTube's icon while it is selected.
-pub fn ring() -> Art {
-    built_in(include_bytes!("../art/ring.png"))
+/// PengTube's icon at its own size, for the phone to fit among the title's.
+pub fn tile() -> Art {
+    built_in(include_bytes!("../icon.png"))
 }
 
-/// The pill under the icons that names PengTube while it is selected.
+/// The pill that names PengTube at the top of its screen.
 pub fn pill() -> Art {
     built_in(include_bytes!("../art/pill.png"))
 }
@@ -50,7 +50,7 @@ fn built_in(png: &[u8]) -> Art {
 /// Reads a PNG at its own size.
 fn decode(png: &[u8]) -> Result<Art, String> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(png));
-    // Palettes, grey and 16-bit channels come out as 8-bit RGB or RGBA.
+    // Palettes, gray and 16-bit channels come out as 8-bit RGB or RGBA.
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
     let mut pixels = vec![0; reader.output_buffer_size()];
@@ -73,7 +73,7 @@ fn decode(png: &[u8]) -> Result<Art, String> {
             .iter()
             .flat_map(|&v| [v, v, v, 255])
             .collect(),
-        other => return Err(format!("unexpected colour type {other:?}")),
+        other => return Err(format!("unexpected color type {other:?}")),
     };
     Ok(Art {
         width: frame.width,
@@ -82,7 +82,7 @@ fn decode(png: &[u8]) -> Result<Art, String> {
     })
 }
 
-/// `top` laid over `bottom` by its alpha, both centred on a canvas that holds them both.
+/// `top` laid over `bottom` by its alpha, both centered on a canvas that holds them both.
 pub fn over(top: &Art, bottom: &Art) -> Art {
     let (width, height) = (top.width.max(bottom.width), top.height.max(bottom.height));
     let offset = |art: &Art| {
@@ -97,12 +97,11 @@ pub fn over(top: &Art, bottom: &Art) -> Art {
         for x in 0..i64::from(width) {
             let [tr, tg, tb, ta] = top.at(x - tx, y - ty).map(u32::from);
             let [br, bg, bb, ba] = bottom.at(x - bx, y - by).map(u32::from);
-            // Alpha is not premultiplied: weigh each colour by how much of it shows.
+            // Alpha is not premultiplied: weigh each color by how much of it shows.
             let below = ba * (255 - ta) / 255;
             let alpha = ta + below;
-            let colour =
-                |t: u32, b: u32| (t * ta + b * below).checked_div(alpha).unwrap_or(0) as u8;
-            rgba.extend_from_slice(&[colour(tr, br), colour(tg, bg), colour(tb, bb), alpha as u8]);
+            let color = |t: u32, b: u32| (t * ta + b * below).checked_div(alpha).unwrap_or(0) as u8;
+            rgba.extend_from_slice(&[color(tr, br), color(tg, bg), color(tb, bb), alpha as u8]);
         }
     }
     Art {
@@ -113,7 +112,7 @@ pub fn over(top: &Art, bottom: &Art) -> Art {
 }
 
 /// `source` at `width` x `height`: each pixel the average of the source pixels it covers (or the
-/// nearest when growing), weighted by alpha so transparent pixels lend no colour.
+/// nearest when growing), weighted by alpha so transparent pixels lend no color.
 pub fn resize(source: &Art, width: u32, height: u32) -> Art {
     let (sx, sy) = (
         source.width as f64 / width as f64,
@@ -134,9 +133,9 @@ pub fn resize(source: &Art, width: u32, height: u32) -> Art {
                 }
             }
             let alpha = sum[3];
-            let colour = |c: u64| (c + alpha / 2).checked_div(alpha).unwrap_or(0) as u8;
+            let color = |c: u64| (c + alpha / 2).checked_div(alpha).unwrap_or(0) as u8;
             let a = ((alpha + count / 2) / count.max(1)) as u8;
-            rgba.extend_from_slice(&[colour(sum[0]), colour(sum[1]), colour(sum[2]), a]);
+            rgba.extend_from_slice(&[color(sum[0]), color(sum[1]), color(sum[2]), a]);
         }
     }
     Art {
@@ -169,7 +168,7 @@ mod tests {
     fn pengtube_s_own_pictures_are_built_in_at_their_sizes() {
         let cases = [
             ("icon", icon(), SIZE),
-            ("ring", ring(), (91, 101)),
+            ("tile", tile(), (256, 256)),
             ("name pill", pill(), (269, 65)),
         ];
         for (name, art, (width, height)) in cases {
@@ -183,7 +182,7 @@ mod tests {
         }
     }
     #[test]
-    fn shrinking_averages_and_transparent_pixels_lend_no_colour() {
+    fn shrinking_averages_and_transparent_pixels_lend_no_color() {
         let (red, clear_blue) = ([255, 0, 0, 255], [0, 0, 255, 0]);
         let cases = [
             ("all red", [red; 4], [255, 0, 0, 255]),

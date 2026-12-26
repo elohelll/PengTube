@@ -104,17 +104,17 @@ fn reach() -> &'static [Spot] {
     static SPOTS: OnceLock<Vec<Spot>> = OnceLock::new();
     SPOTS.get_or_init(|| {
         let (width, height) = (VIDEO.0 as usize, VIDEO.1 as usize);
-        let centre = (width as f32 / 2.0, height as f32 / 2.0);
+        let center = (width as f32 / 2.0, height as f32 / 2.0);
         let (a, b) = radii();
         let far = a.max(b) + REACH;
-        let top = (centre.1 - far).floor().max(0.0) as usize;
-        let bottom = ((centre.1 + far).ceil() as usize).min(height);
-        let left = (centre.0 - far).floor().max(0.0) as usize;
-        let right = ((centre.0 + far).ceil() as usize).min(width);
+        let top = (center.1 - far).floor().max(0.0) as usize;
+        let bottom = ((center.1 + far).ceil() as usize).min(height);
+        let left = (center.0 - far).floor().max(0.0) as usize;
+        let right = ((center.0 + far).ceil() as usize).min(width);
         let mut spots = Vec::new();
         for y in top..bottom {
             for x in left..right {
-                let (dx, dy) = (x as f32 + 0.5 - centre.0, y as f32 + 0.5 - centre.1);
+                let (dx, dy) = (x as f32 + 0.5 - center.0, y as f32 + 0.5 - center.1);
                 let (nx, ny) = (dx / a, dy / b);
                 let beyond = ((nx * nx + ny * ny).sqrt() - 1.0) * (a + b) / 2.0;
                 if (0.0..REACH).contains(&beyond) {

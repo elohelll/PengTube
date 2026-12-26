@@ -1,0 +1,9 @@
+{
+  "category": "Phone Apps",
+  "summary": "Search and watch YouTube on the in-title phone.",
+  "description": "A YouTube app for the in-title phone. Search, or paste a link to a video, playlist or channel, and watch with autoplay, video controls and a volume slider. Videos can play on with the phone put away, and fill the screen when you turn the phone on its side.",
+  "cxx": false,
+  "leave_out": ["art", "package.sh", "penguins.txt", "fonts/DejaVuSans.ttf", "fonts/DejaVuSans-Bold.ttf"],
+  "hotkeys": "Only while PengTube is open: Arrows or WASD / D-pad or left stick: navigate; Enter / A: select; Space / X: pause; R / right stick click: turn the phone; Tab / Y: full screen on its side; Esc or Backspace / B: back; Ctrl+V: paste a link; Ctrl+Backspace: clear the search box",
+  "notes": "Needs yt-dlp and ffmpeg on PATH. Keep yt-dlp up to date: YouTube often breaks older versions. Pasting needs wl-clipboard (Wayland), or xclip or xsel (X11). Uses the internet (network = true): your searches and pasted links go to YouTube, and thumbnails and videos come from there. Needs PengVIn 0.3.3 or newer. Typing a search needs a keyboard."
+}

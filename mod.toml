@@ -1,7 +1,9 @@
 name = "PengTube"
-version = "1.0.1"
+version = "1.1.0"
 author = "ę"
-description = "Watch YouTube on the in-game phone: search, video controls, autoplay, full screen, background play and volume. Keys: Arrows or D-pad navigate. Enter or A selects. Space or X pauses. R or Y turns full screen. Esc, Backspace or B goes back."
-library = "pengtube.so"
+description = "Watch YouTube on the in-game phone: search, video controls, autoplay, landscape, background play and volume. Keys: Arrows or D-pad navigate. Enter or A selects. Space or X pauses. R or right stick turns the phone. Esc, Backspace or B goes back."
+library = "libpengtube.so"
+# PengVIn 0.3.3, which turns the phone: an older one says to update.
+abi = "1.9"
 network = true
-enabled = true
+enabled = false

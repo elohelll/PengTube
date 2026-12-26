@@ -1,6 +1,7 @@
 //! Drawing PengTube's screen: shapes, pictures and text on a canvas the size of the phone's screen.
-//! The phone shows its screen stretched sideways, so text and rounded corners are drawn narrower
-//! than they are tall, by [`SQUEEZE`], to look right on the phone.
+//! The phone shows its screen stretched across its short side, so text and rounded corners are drawn
+//! narrower than they are tall while it is upright and wider while it is on its side, by
+//! [`Hold::squeeze`], to look right on the phone.
 
 use std::sync::OnceLock;
 
@@ -8,9 +9,31 @@ use fontdue::{Font, FontSettings};
 
 use crate::art::Art;
 
-/// How much narrower than tall a shape is drawn to look round on the phone: its icons are 75 wide
-/// and 85 tall on the screen.
-pub const SQUEEZE: f32 = 75.0 / 85.0;
+/// How the player holds the phone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hold {
+    Upright,
+    /// On its side, in landscape.
+    Side,
+}
+
+impl Hold {
+    /// How wide a shape one pixel tall is drawn to look as wide as tall on the phone, whose icons
+    /// are 75 wide and 85 tall on the upright screen.
+    pub const fn squeeze(self) -> f32 {
+        match self {
+            Hold::Upright => 75.0 / 85.0,
+            Hold::Side => 85.0 / 75.0,
+        }
+    }
+}
+
+/// A font as it is drawn for the phone held one way.
+#[derive(Clone, Copy)]
+pub struct Type {
+    font: &'static Font,
+    squeeze: f32,
+}
 
 /// A rectangle on the canvas: left, top, width, height.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -22,60 +45,66 @@ pub struct Rect {
 }
 
 /// The fonts, DejaVu Sans, built into PengTube.
-pub fn regular() -> &'static Font {
+pub fn regular(hold: Hold) -> Type {
     static FONT: OnceLock<Font> = OnceLock::new();
-    FONT.get_or_init(|| load(include_bytes!("../fonts/DejaVuSans.ttf")))
+    Type {
+        font: FONT.get_or_init(|| load(include_bytes!("../fonts/DejaVuSans.ttf"))),
+        squeeze: hold.squeeze(),
+    }
 }
 
-pub fn bold() -> &'static Font {
+pub fn bold(hold: Hold) -> Type {
     static FONT: OnceLock<Font> = OnceLock::new();
-    FONT.get_or_init(|| load(include_bytes!("../fonts/DejaVuSans-Bold.ttf")))
+    Type {
+        font: FONT.get_or_init(|| load(include_bytes!("../fonts/DejaVuSans-Bold.ttf"))),
+        squeeze: hold.squeeze(),
+    }
 }
 
 fn load(bytes: &[u8]) -> Font {
     Font::from_bytes(bytes, FontSettings::default()).expect("the built-in font reads")
 }
 
-/// A canvas of `width` × `height`, filled with `colour`.
-pub fn canvas(width: u32, height: u32, colour: [u8; 4]) -> Art {
+/// A canvas of `width` × `height`, filled with `color`.
+pub fn canvas(width: u32, height: u32, color: [u8; 4]) -> Art {
     Art {
         width,
         height,
-        rgba: colour.repeat((width * height) as usize),
+        rgba: color.repeat((width * height) as usize),
     }
 }
 
-/// Lays `colour` over the pixel at `(x, y)` by `cover`, 0 to 1; outside the canvas, nothing.
-fn blend(canvas: &mut Art, x: i64, y: i64, colour: [u8; 4], cover: f32) {
+/// Lays `color` over the pixel at `(x, y)` by `cover`, 0 to 1; outside the canvas, nothing.
+fn blend(canvas: &mut Art, x: i64, y: i64, color: [u8; 4], cover: f32) {
     if x < 0 || y < 0 || x >= i64::from(canvas.width) || y >= i64::from(canvas.height) {
         return;
     }
     let at = ((y as u32 * canvas.width + x as u32) * 4) as usize;
-    blend_pixel(&mut canvas.rgba[at..at + 4], colour, cover);
+    blend_pixel(&mut canvas.rgba[at..at + 4], color, cover);
 }
 
-/// Lays `colour` over `pixel` by `cover`, 0 to 1.
-fn blend_pixel(pixel: &mut [u8], colour: [u8; 4], cover: f32) {
-    let alpha = cover.clamp(0.0, 1.0) * f32::from(colour[3]) / 255.0;
+/// Lays `color` over `pixel` by `cover`, 0 to 1.
+fn blend_pixel(pixel: &mut [u8], color: [u8; 4], cover: f32) {
+    let alpha = cover.clamp(0.0, 1.0) * f32::from(color[3]) / 255.0;
     if alpha <= 0.0 {
         return;
     }
     if alpha >= 1.0 {
-        pixel.copy_from_slice(&colour);
+        pixel.copy_from_slice(&color);
         return;
     }
     for c in 0..3 {
-        let mixed = f32::from(pixel[c]) * (1.0 - alpha) + f32::from(colour[c]) * alpha;
+        let mixed = f32::from(pixel[c]) * (1.0 - alpha) + f32::from(color[c]) * alpha;
         pixel[c] = mixed.round() as u8;
     }
     pixel[3] = pixel[3].max((alpha * 255.0).round() as u8);
 }
 
 /// How much of the pixel at `(x, y)` a rounded rectangle covers, its corners `radius` tall and
-/// `radius * SQUEEZE` wide.
-fn rounded_cover(rect: Rect, radius: f32, x: f32, y: f32) -> f32 {
+/// `radius * squeeze` wide.
+fn rounded_cover(rect: Rect, squeeze: f32, radius: f32, x: f32, y: f32) -> f32 {
     let (cx, cy) = (x + 0.5, y + 0.5);
-    let (rx, ry) = (radius * SQUEEZE, radius);
+    let (rx, ry) = (radius * squeeze, radius);
     // Distance outside the rectangle shrunk by the corners, in the corners' own measure.
     let dx = (rect.x + rx - cx)
         .max(cx - (rect.x + rect.width - rx))
@@ -102,7 +131,8 @@ fn rounded_cover(rect: Rect, radius: f32, x: f32, y: f32) -> f32 {
 }
 
 /// Fills a rounded rectangle.
-pub fn fill(canvas: &mut Art, rect: Rect, radius: f32, colour: [u8; 4]) {
+pub fn fill(canvas: &mut Art, hold: Hold, rect: Rect, radius: f32, color: [u8; 4]) {
+    let squeeze = hold.squeeze();
     let (x0, y0) = (rect.x.floor() as i64 - 1, rect.y.floor() as i64 - 1);
     let (x1, y1) = (
         (rect.x + rect.width).ceil() as i64 + 1,
@@ -110,32 +140,39 @@ pub fn fill(canvas: &mut Art, rect: Rect, radius: f32, colour: [u8; 4]) {
     );
     for y in y0..y1 {
         // Only the edges are worked out pixel by pixel: the middle of the row is all covered.
-        let (start, end) = covered(rect, radius, y, (x0, x1)).unwrap_or((x1, x1));
+        let (start, end) = covered(rect, squeeze, radius, y, (x0, x1)).unwrap_or((x1, x1));
         for x in (x0..start).chain(end..x1) {
-            let cover = rounded_cover(rect, radius, x as f32, y as f32);
-            blend(canvas, x, y, colour, cover);
+            let cover = rounded_cover(rect, squeeze, radius, x as f32, y as f32);
+            blend(canvas, x, y, color, cover);
         }
         for x in start..end {
-            blend(canvas, x, y, colour, 1.0);
+            blend(canvas, x, y, color, 1.0);
         }
     }
 }
 
 /// The pixels of row `y` within `(x0, x1)` that a rounded rectangle covers wholly, from the first
 /// to past the last; `None` if none. A rounded rectangle has no dents, so they run unbroken.
-fn covered(rect: Rect, radius: f32, y: i64, (x0, x1): (i64, i64)) -> Option<(i64, i64)> {
-    let whole = |x: i64| rounded_cover(rect, radius, x as f32, y as f32) >= 1.0;
+fn covered(
+    rect: Rect,
+    squeeze: f32,
+    radius: f32,
+    y: i64,
+    (x0, x1): (i64, i64),
+) -> Option<(i64, i64)> {
+    let whole = |x: i64| rounded_cover(rect, squeeze, radius, x as f32, y as f32) >= 1.0;
     let start = (x0..x1).find(|&x| whole(x))?;
     let end = (start..x1).rev().find(|&x| whole(x))? + 1;
     Some((start, end))
 }
 
 /// Draws the outline of a rounded rectangle, `width` thick inside its edge.
-pub fn outline(canvas: &mut Art, rect: Rect, radius: f32, width: f32, colour: [u8; 4]) {
+pub fn outline(canvas: &mut Art, hold: Hold, rect: Rect, radius: f32, width: f32, color: [u8; 4]) {
+    let squeeze = hold.squeeze();
     let inner = Rect {
-        x: rect.x + width * SQUEEZE,
+        x: rect.x + width * squeeze,
         y: rect.y + width,
-        width: rect.width - 2.0 * width * SQUEEZE,
+        width: rect.width - 2.0 * width * squeeze,
         height: rect.height - 2.0 * width,
     };
     let inner_radius = (radius - width).max(0.0);
@@ -146,12 +183,12 @@ pub fn outline(canvas: &mut Art, rect: Rect, radius: f32, width: f32, colour: [u
     );
     for y in y0..y1 {
         // Where the inside covers the pixel wholly, the outline does not reach.
-        let (start, end) = covered(inner, inner_radius, y, (x0, x1)).unwrap_or((x1, x1));
+        let (start, end) = covered(inner, squeeze, inner_radius, y, (x0, x1)).unwrap_or((x1, x1));
         for x in (x0..start).chain(end..x1) {
             let (fx, fy) = (x as f32, y as f32);
-            let cover =
-                rounded_cover(rect, radius, fx, fy) - rounded_cover(inner, inner_radius, fx, fy);
-            blend(canvas, x, y, colour, cover);
+            let cover = rounded_cover(rect, squeeze, radius, fx, fy)
+                - rounded_cover(inner, squeeze, inner_radius, fx, fy);
+            blend(canvas, x, y, color, cover);
         }
     }
 }
@@ -187,28 +224,28 @@ pub fn picture(canvas: &mut Art, picture: &Art, x: i64, y: i64, clip: (i64, i64)
 }
 
 /// How wide `text` is drawn at `size` pixels tall.
-pub fn width(font: &'static Font, size: f32, text: &str) -> f32 {
+pub fn width(font: Type, size: f32, text: &str) -> f32 {
     text.chars()
         .map(|c| letter(font, c, size).advance)
         .sum::<f32>()
-        * SQUEEZE
+        * font.squeeze
 }
 
 /// Draws `text` at `size` pixels tall from `x` along the baseline at `y`, keeping inside `clip`'s
 /// rows.
 pub fn text(
     canvas: &mut Art,
-    font: &'static Font,
+    font: Type,
     size: f32,
     text: &str,
     (x, y): (f32, f32),
-    colour: [u8; 4],
+    color: [u8; 4],
     clip: (i64, i64),
 ) {
     let mut pen = x;
     for c in text.chars() {
         let letter = letter(font, c, size);
-        let left = pen + letter.xmin * SQUEEZE;
+        let left = pen + letter.xmin * font.squeeze;
         let top = y - letter.height as f32 - letter.ymin;
         for gy in 0..letter.height {
             let cy = top as i64 + gy as i64;
@@ -217,14 +254,14 @@ pub fn text(
             }
             let row = &letter.cover[gy * letter.drawn..(gy + 1) * letter.drawn];
             for (dx, &cover) in row.iter().enumerate() {
-                blend(canvas, left.round() as i64 + dx as i64, cy, colour, cover);
+                blend(canvas, left.round() as i64 + dx as i64, cy, color, cover);
             }
         }
-        pen += letter.advance * SQUEEZE;
+        pen += letter.advance * font.squeeze;
     }
 }
 
-/// A letter as drawn, narrowed by [`SQUEEZE`]: how much of each pixel it covers, row by row.
+/// A letter as drawn, made narrower or wider as its [`Type`] is: how much of each pixel it covers, row by row.
 struct Letter {
     xmin: f32,
     ymin: f32,
@@ -235,24 +272,26 @@ struct Letter {
 }
 
 /// `c` in `font` at `size`, drawn once and kept: the same few letters are drawn over and over.
-fn letter(font: &'static Font, c: char, size: f32) -> std::sync::Arc<Letter> {
-    type Letters = std::collections::HashMap<(usize, char, u32), std::sync::Arc<Letter>>;
+fn letter(Type { font, squeeze }: Type, c: char, size: f32) -> std::sync::Arc<Letter> {
+    type Key = (usize, u32, char, u32);
+    type Letters = std::collections::HashMap<Key, std::sync::Arc<Letter>>;
     static LETTERS: std::sync::Mutex<Option<Letters>> = std::sync::Mutex::new(None);
-    let key = (std::ptr::from_ref(font) as usize, c, size.to_bits());
+    let face = std::ptr::from_ref(font) as usize;
+    let key = (face, squeeze.to_bits(), c, size.to_bits());
     let mut letters = LETTERS.lock().unwrap_or_else(|e| e.into_inner());
     let letters = letters.get_or_insert_with(Letters::new);
     if let Some(letter) = letters.get(&key) {
         return std::sync::Arc::clone(letter);
     }
     let (metrics, coverage) = font.rasterize(c, size);
-    let drawn = (metrics.width as f32 * SQUEEZE).ceil() as usize;
+    let drawn = (metrics.width as f32 * squeeze).ceil() as usize;
     let mut cover = Vec::with_capacity(drawn * metrics.height);
     for gy in 0..metrics.height {
         let row = &coverage[gy * metrics.width..(gy + 1) * metrics.width];
         for dx in 0..drawn {
             // Each drawn column takes the glyph's columns under it, by how much of each.
-            let from = dx as f32 / SQUEEZE;
-            let to = (dx + 1) as f32 / SQUEEZE;
+            let from = dx as f32 / squeeze;
+            let to = (dx + 1) as f32 / squeeze;
             let mut sum = 0.0;
             let mut column = from.floor() as usize;
             while (column as f32) < to && column < metrics.width {
@@ -260,7 +299,7 @@ fn letter(font: &'static Font, c: char, size: f32) -> std::sync::Arc<Letter> {
                 sum += f32::from(row[column]) / 255.0 * overlap;
                 column += 1;
             }
-            cover.push(sum * SQUEEZE);
+            cover.push(sum * squeeze);
         }
     }
     let letter = std::sync::Arc::new(Letter {
@@ -277,7 +316,7 @@ fn letter(font: &'static Font, c: char, size: f32) -> std::sync::Arc<Letter> {
 
 /// `text` broken into at most `lines` lines no wider than `room`, the last one cut short with an
 /// ellipsis if it does not all fit.
-pub fn wrap(font: &'static Font, size: f32, text: &str, room: f32, lines: usize) -> Vec<String> {
+pub fn wrap(font: Type, size: f32, text: &str, room: f32, lines: usize) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut line = String::new();
     for word in text.split_whitespace() {
@@ -326,11 +365,11 @@ mod tests {
     use super::*;
 
     /// Every pixel of a canvas worked out one by one, as `cover` says.
-    fn one_by_one(cover: impl Fn(f32, f32) -> f32, colour: [u8; 4]) -> Art {
+    fn one_by_one(cover: impl Fn(f32, f32) -> f32, color: [u8; 4]) -> Art {
         let mut canvas = canvas(64, 48, [40, 80, 120, 255]);
         for y in 0..48 {
             for x in 0..64 {
-                blend(&mut canvas, x, y, colour, cover(x as f32, y as f32));
+                blend(&mut canvas, x, y, color, cover(x as f32, y as f32));
             }
         }
         canvas
@@ -370,26 +409,30 @@ mod tests {
                 [9, 200, 9, 255],
             ),
         ];
-        for (name, shape, radius, colour) in cases {
+        let both = [Hold::Upright, Hold::Side];
+        for ((name, shape, radius, color), hold) in
+            cases.iter().flat_map(|&case| both.map(|hold| (case, hold)))
+        {
+            let squeeze = hold.squeeze();
             let mut filled = canvas(64, 48, [40, 80, 120, 255]);
-            fill(&mut filled, shape, radius, colour);
-            let want = one_by_one(|x, y| rounded_cover(shape, radius, x, y), colour);
-            assert!(filled.rgba == want.rgba, "{name}: filled");
+            fill(&mut filled, hold, shape, radius, color);
+            let want = one_by_one(|x, y| rounded_cover(shape, squeeze, radius, x, y), color);
+            assert!(filled.rgba == want.rgba, "{name}, {hold:?}: filled");
             let mut outlined = canvas(64, 48, [40, 80, 120, 255]);
-            outline(&mut outlined, shape, radius, 2.5, colour);
+            outline(&mut outlined, hold, shape, radius, 2.5, color);
             let inner = Rect {
-                x: shape.x + 2.5 * SQUEEZE,
+                x: shape.x + 2.5 * squeeze,
                 y: shape.y + 2.5,
-                width: shape.width - 5.0 * SQUEEZE,
+                width: shape.width - 5.0 * squeeze,
                 height: shape.height - 5.0,
             };
             let ring = |x, y| {
-                rounded_cover(shape, radius, x, y)
-                    - rounded_cover(inner, (radius - 2.5).max(0.0), x, y)
+                rounded_cover(shape, squeeze, radius, x, y)
+                    - rounded_cover(inner, squeeze, (radius - 2.5).max(0.0), x, y)
             };
             assert!(
-                outlined.rgba == one_by_one(ring, colour).rgba,
-                "{name}: outlined"
+                outlined.rgba == one_by_one(ring, color).rgba,
+                "{name}, {hold:?}: outlined"
             );
         }
     }
@@ -438,13 +481,21 @@ mod tests {
             text(&mut canvas, font, 30.0, "W", (2.0, 32.0), [255; 4], (0, 40));
             canvas.rgba
         };
-        assert!(drawn(regular()) != drawn(bold()), "bold is bolder");
-        assert_eq!(drawn(bold()), drawn(bold()), "and the same each time");
+        let (thin, thick) = (regular(Hold::Upright), bold(Hold::Upright));
+        assert!(drawn(thin) != drawn(thick), "bold is bolder");
+        assert_eq!(drawn(thick), drawn(thick), "and the same each time");
+        let side = bold(Hold::Side);
+        assert!(drawn(side) != drawn(thick), "each way of holding its own");
+        let (upright, side) = (width(thick, 30.0, "W"), width(side, 30.0, "W"));
+        assert!(
+            (side / upright - (85.0f32 / 75.0).powi(2)).abs() < 0.001,
+            "as much wider on its side as it is narrower upright"
+        );
     }
 
     #[test]
     fn text_is_wrapped_into_the_room_given() {
-        let font = regular();
+        let font = regular(Hold::Upright);
         let room = width(font, 20.0, "a fairly long line");
         let cases = [
             ("fits on one line", "short words", 2, vec!["short words"]),
@@ -476,7 +527,7 @@ mod tests {
 
     #[test]
     fn a_word_longer_than_the_room_is_cut_short() {
-        let font = regular();
+        let font = regular(Hold::Upright);
         let room = width(font, 20.0, "abcdef");
         let got = wrap(font, 20.0, "abcdefghijklmnop", room, 2);
         assert_eq!(got.len(), 1);
@@ -493,9 +544,16 @@ mod tests {
             height: 20.0,
         };
         let mut filled = canvas(64, 40, [0, 0, 0, 255]);
-        fill(&mut filled, rect, 6.0, [255, 255, 255, 255]);
+        fill(&mut filled, Hold::Upright, rect, 6.0, [255, 255, 255, 255]);
         let mut ring = canvas(64, 40, [0, 0, 0, 255]);
-        outline(&mut ring, rect, 6.0, 2.0, [255, 255, 255, 255]);
+        outline(
+            &mut ring,
+            Hold::Upright,
+            rect,
+            6.0,
+            2.0,
+            [255, 255, 255, 255],
+        );
         let red = |art: &Art, x, y| art.at(x, y)[0];
         let cases = [
             ("middle of the fill", red(&filled, 30, 20), 255),

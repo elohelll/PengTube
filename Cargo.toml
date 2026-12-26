@@ -1,20 +1,26 @@
 [package]
 name = "pengtube"
 description = "A YouTube app for the title's in-game phone, as a PengVIn mod"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2024"
 rust-version = "1.100"
 license = "GPL-3.0-or-later"
 publish = false
+
+# PengTube is on its own, wherever it is checked out.
+[workspace]
 
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
 fontdue = "0.9.5"
-pengvin-mod = { git = "https://seed.radicle.garden/zxHwvJLY7bLvyEcEKrSHoU3uhKys.git", rev = "f62013f7307c22ebdedd55a2da94c7a156c3ca3f" }
+# `pengvin-kit` and `pengvin-test` need the same link and `rev`: Cargo takes two as two SDKs.
+pengvin-kit = { git = "https://seed.radicle.garden/zxHwvJLY7bLvyEcEKrSHoU3uhKys.git", rev = "e85a62d867de9e5746edcaed6db9fc3126f6d991" }
 png = "0.17"
 
+[dev-dependencies]
+pengvin-test = { git = "https://seed.radicle.garden/zxHwvJLY7bLvyEcEKrSHoU3uhKys.git", rev = "e85a62d867de9e5746edcaed6db9fc3126f6d991" }
+
 [profile.release]
-panic = "abort"
 lto = true

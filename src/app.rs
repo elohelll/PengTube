@@ -1,29 +1,27 @@
 //! PengTube's screen while it is open, kept between openings: the search, the feed, the highlight
 //! and the video stay as they were. Each time the title starts, the first opening searches for
-//! penguins; the switches are saved beside the mod.
+//! penguins; the switches are saved in a file of PengTube's own.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
+use std::thread::JoinHandle;
 
-use pengvin_mod::{Host, LogLevel};
+use pengvin_kit::prelude::*;
 
 use crate::art::{self, Art};
+use crate::draw::{self, Hold};
 use crate::glyph::{self, Glyph};
-use crate::ui::{self, Action, App};
-use crate::{feed, home, launch, player, tick};
+use crate::ui::{self, Action, App, View};
+use crate::{feed, launch, player, screen, tick};
 
 static APP: Mutex<Option<App>> = Mutex::new(None);
-/// Where the switches are saved.
+/// The file the switches are saved in.
 static SAVED: OnceLock<PathBuf> = OnceLock::new();
-/// The screen's backdrop, and the player's name pill sized for the top.
-static BACKDROP: OnceLock<Art> = OnceLock::new();
-static PILL: OnceLock<Option<Art>> = OnceLock::new();
-/// PengTube's icon, sized for the penguin button.
-static ICON: OnceLock<Art> = OnceLock::new();
-/// The watchers that paint the screen and the video.
-static SCREEN: AtomicU64 = AtomicU64::new(0);
-pub static VIDEO: AtomicU64 = AtomicU64::new(0);
+/// PengTube's threads that stop with it.
+static THREADS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
+/// What the page is drawn with, upright and on its side.
+static LOOKS: OnceLock<[Look; 2]> = OnceLock::new();
 /// Whether the screen shows, and whether the search box takes typing.
 pub static SHOWN: AtomicBool = AtomicBool::new(false);
 pub static TYPING: AtomicBool = AtomicBool::new(false);
@@ -33,6 +31,28 @@ static HOLDING: AtomicBool = AtomicBool::new(false);
 pub static SLIDING: AtomicBool = AtomicBool::new(false);
 /// Counts searches, so that results of one since replaced are dropped.
 static SEARCHES: AtomicU64 = AtomicU64::new(0);
+
+/// The pictures the page is drawn with, sized for the phone held one way.
+struct Look {
+    backdrop: Art,
+    /// The player's name pill, at the top.
+    pill: Art,
+    /// PengTube's icon, as the penguin button.
+    icon: Art,
+}
+
+impl Look {
+    fn new(hold: Hold, pill: &Art, icon: &Art) -> Look {
+        let layout = ui::layout(hold);
+        let (width, height) = layout.screen;
+        let button = layout.button;
+        Look {
+            backdrop: draw::canvas(width, height, [15, 15, 15, 255]),
+            pill: fit_pill(hold, pill),
+            icon: art::resize(icon, button.width.round() as u32, button.height as u32),
+        }
+    }
+}
 
 /// What PengTube keeps of the video between openings.
 pub struct Playing {
@@ -49,41 +69,31 @@ pub static PLAYING: Mutex<Playing> = Mutex::new(Playing {
     now: None,
 });
 
-/// Sets the screen up at load: `saved` is where the switches are kept.
-pub fn start(
-    saved: PathBuf,
-    backdrop: Art,
-    pill: Option<&Art>,
-    icon: &Art,
-    (screen, video): (u64, u64),
-) {
-    let text = std::fs::read_to_string(&saved).unwrap_or_default();
+/// Sets the screen up at load, with the switches as they were saved in `data`, PengTube's own folder.
+pub fn start(data: &Path, pill: &Art, icon: &Art) {
     // Each time the title starts, PengTube first opens on penguins.
     let query = random_penguins("").to_string();
+    let _ = LOOKS.set([Hold::Upright, Hold::Side].map(|hold| Look::new(hold, pill, icon)));
+    let file = data.join("state.txt");
+    let text = std::fs::read_to_string(&file).unwrap_or_default();
     let background = setting(&text, "background").is_some_and(|v| v == "on");
     let autoplay = setting(&text, "autoplay").is_none_or(|v| v != "off");
-    let volume = saved_volume(&text);
-    let _ = SAVED.set(saved);
-    let _ = BACKDROP.set(backdrop);
-    let _ = PILL.set(pill.map(fit_pill));
-    let (width, height) = (ui::BUTTON.width.round() as u32, ui::BUTTON.height as u32);
-    let _ = ICON.set(art::resize(icon, width, height));
-    SCREEN.store(screen, Ordering::Release);
-    VIDEO.store(video, Ordering::Release);
-    *lock() = Some(App::new(query, background, autoplay, volume));
+    *lock() = Some(App::new(query, background, autoplay, saved_volume(&text)));
+    let _ = SAVED.set(file);
 }
 
 fn lock() -> std::sync::MutexGuard<'static, Option<App>> {
     APP.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The player's name pill, made to fit the top of the screen.
-fn fit_pill(pill: &Art) -> Art {
-    let (room_width, room_height) = (ui::HEADER.width, ui::HEADER.height);
-    let scale = (room_width / pill.width as f32)
-        .min(room_height / pill.height as f32)
+/// The player's name pill, drawn for the upright phone, made to fit the top of the screen.
+fn fit_pill(hold: Hold, pill: &Art) -> Art {
+    let room = ui::layout(hold).header;
+    let across = pill.width as f32 * hold.squeeze() / Hold::Upright.squeeze();
+    let scale = (room.width / across)
+        .min(room.height / pill.height as f32)
         .min(1.0);
-    let width = ((pill.width as f32 * scale).round() as u32).max(1);
+    let width = ((across * scale).round() as u32).max(1);
     let height = ((pill.height as f32 * scale).round() as u32).max(1);
     art::resize(pill, width, height)
 }
@@ -153,10 +163,12 @@ fn setting(text: &str, name: &str) -> Option<String> {
 /// full.
 fn saved_volume(text: &str) -> u8 {
     let percent = setting(text, "volume").and_then(|v| v.parse::<u32>().ok());
-    percent.map_or(ui::FIRST_VOLUME, |p| {
-        let step = (p.min(100) * u32::from(ui::LOUDEST) + 50) / 100;
-        step as u8
-    })
+    percent.map_or(ui::FIRST_VOLUME, volume_step)
+}
+
+/// The volume step nearest to a percentage.
+fn volume_step(percent: u32) -> u8 {
+    ((percent.min(100) * u32::from(ui::LOUDEST) + 50) / 100) as u8
 }
 
 /// A volume step as the percentage saved.
@@ -165,7 +177,7 @@ fn volume_percent(step: u8) -> u32 {
 }
 
 fn save(app: &App) {
-    let Some(path) = SAVED.get() else {
+    let Some(file) = SAVED.get() else {
         return;
     };
     let on = |on: bool| if on { "on" } else { "off" };
@@ -175,30 +187,48 @@ fn save(app: &App) {
         on(app.autoplay),
         volume_percent(app.volume)
     );
-    let _ = std::fs::write(path, text);
+    if let Err(why) = std::fs::write(file, text) {
+        crate::log(
+            LogLevel::Warn,
+            &format!("the switches are not saved: {why}"),
+        );
+    }
 }
 
 /// Paints the screen as it is now, if it shows.
-fn redraw(session: &Host, app: &App) {
+fn redraw(app: &App) {
     if !SHOWN.load(Ordering::Acquire) {
         return;
     }
-    // The title shows under the search box, but not over a video turned to fill the screen.
-    let title = app.title.as_deref().filter(|_| !app.turned);
-    crate::marquee::show(session, title);
+    // The title shows under the search box, but not over a video that fills the screen.
+    let full = app.view() == View::Full;
+    screen::scroll(app.title.as_deref().filter(|_| !full), app.hold);
     REDRAW.ask();
-    PAINTER.get_or_init(|| {
-        std::thread::Builder::new()
-            .name("pengtube-painter".into())
-            .spawn(paint_screen)
-            .map_err(|e| {
-                session.log(
-                    LogLevel::Info,
-                    &format!("PengTube: cannot start drawing: {e}"),
-                );
-            })
-            .ok()
+    DRAWING.get_or_init(|| {
+        for (name, work) in [
+            ("pengtube-screen", show_screen as fn()),
+            ("pengtube-painter", draw_page),
+        ] {
+            if let Err(why) = spawn(name, work) {
+                crate::log(LogLevel::Error, &why);
+            }
+        }
     });
+}
+
+fn show_screen() {
+    if let Some(session) = crate::session() {
+        screen::show(session);
+    }
+}
+
+/// Starts a thread that ends when PengTube stops.
+pub fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> Result<(), String> {
+    let thread = std::thread::Builder::new().name(name.into()).spawn(work);
+    let thread = thread.map_err(|e| format!("cannot start the thread {name}: {e}"))?;
+    let mut threads = THREADS.lock().unwrap_or_else(|e| e.into_inner());
+    threads.push(thread);
+    Ok(())
 }
 
 /// Asks for the screen to be drawn again, taken by the painter once for however many came
@@ -247,22 +277,17 @@ static REDRAW: Asks = Asks {
     asked: Mutex::new(Ask::None),
     ready: Condvar::new(),
 };
-/// The thread that draws the screen, away from the title's frames, started at the first ask.
-static PAINTER: OnceLock<Option<std::thread::JoinHandle<()>>> = OnceLock::new();
-/// Held to paint the screen, and to put it away: nothing is painted after PengTube closed.
-static PAINTING: Mutex<()> = Mutex::new(());
+/// Whether the threads that draw the page and show it, away from the title's frames, were started:
+/// at the first ask.
+static DRAWING: OnceLock<()> = OnceLock::new();
 
 /// Draws the screen as asked until PengTube stops.
-fn paint_screen() {
-    let Some(session) = crate::session() else {
-        return;
-    };
-    let (width, height) = ui::SCREEN;
+fn draw_page() {
     while REDRAW.wait() == Ask::Redraw {
-        let Some(backdrop) = BACKDROP.get() else {
+        let Some([upright, side]) = LOOKS.get() else {
             continue;
         };
-        let canvas = {
+        let (canvas, view) = {
             let guard = lock();
             let Some(app) = guard.as_ref() else {
                 continue;
@@ -270,33 +295,44 @@ fn paint_screen() {
             if !SHOWN.load(Ordering::Acquire) {
                 continue;
             }
-            app.draw(backdrop, PILL.get().and_then(Option::as_ref), ICON.get())
+            let look = match app.hold {
+                Hold::Upright => upright,
+                Hold::Side => side,
+            };
+            let canvas = app.draw(&look.backdrop, Some(&look.pill), Some(&look.icon));
+            (canvas, app.view())
         };
-        let _painting = PAINTING.lock().unwrap_or_else(|e| e.into_inner());
-        if !SHOWN.load(Ordering::Acquire) {
-            continue;
-        }
-        session.screens().paint_when(
-            SCREEN.load(Ordering::Acquire),
-            0,
-            (0, 0, width, height),
-            &canvas.rgba,
-            0,
-            &home::points(),
-            home::NEEDED,
-        );
+        screen::page(canvas.rgba, view);
     }
 }
 
-/// PengTube is stopping: the painter stops too.
+/// PengTube is stopping: the video, and PengTube's own threads, stop too.
 pub fn stop() {
+    // A search or a paste may wait for its program longer than the title should for it: it finds
+    // the screen gone and does nothing more. Nothing plays another video from here on either.
+    SEARCHES.fetch_add(1, Ordering::AcqRel);
+    *lock() = None;
+    let player = PLAYING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .player
+        .take();
+    if let Some(player) = player {
+        player.end();
+    }
     REDRAW.stop();
+    screen::stop();
+    let threads = std::mem::take(&mut *THREADS.lock().unwrap_or_else(|e| e.into_inner()));
+    for thread in threads {
+        let _ = thread.join();
+    }
 }
 
 /// PengTube opened: its screen shows as it was left, the first time with a search under way, and
 /// a video paused by closing goes on.
-pub fn opened(session: &Host) {
+pub fn opened() {
     SHOWN.store(true, Ordering::Release);
+    screen::again();
     {
         let mut playing = PLAYING.lock().unwrap_or_else(|e| e.into_inner());
         let resume = std::mem::take(&mut playing.paused_by_closing);
@@ -315,16 +351,12 @@ pub fn opened(session: &Host) {
     if first {
         search(app, app.query.clone());
     }
-    redraw(session, app);
+    redraw(app);
 }
 
 /// PengTube closed: its screen and the video go, and the video pauses unless it plays on.
 pub fn closed(session: &Host) {
-    {
-        // A drawing under way is not painted after this.
-        let _painting = PAINTING.lock().unwrap_or_else(|e| e.into_inner());
-        SHOWN.store(false, Ordering::Release);
-    }
+    SHOWN.store(false, Ordering::Release);
     TYPING.store(false, Ordering::Release);
     SLIDING.store(false, Ordering::Release);
     hold_keys(session);
@@ -354,88 +386,70 @@ pub fn closed(session: &Host) {
         } else {
             "nothing plays"
         };
-        session.log(
+        crate::log(
             LogLevel::Info,
             &format!(
-                "PengTube: background play is {}; {what}",
+                "background play is {}; {what}",
                 if background { "on" } else { "off" }
             ),
         );
     }
-    let (x, y) = ui::VIDEO_AT;
-    let (width, height) = ui::VIDEO;
-    let video = VIDEO.load(Ordering::Acquire);
-    session
-        .screens()
-        .paint(video, 0, (x, y, width, height), &[]);
-    session
-        .screens()
-        .paint(SCREEN.load(Ordering::Acquire), 0, (0, 0, 1, 1), &[]);
-    crate::marquee::show(session, None);
+    screen::no_video();
+    screen::scroll(None, Hold::Upright);
 }
 
-/// Presses of the arrows, accept and back while PengTube is open, as `nav` bits. Whether
-/// PengTube closed.
-pub fn pressed(session: &Host, presses: u8) -> bool {
-    let mut guard = lock();
-    let Some(app) = guard.as_mut() else {
-        return false;
-    };
-    let mut close = false;
-    let mut did = false;
-    for bit in 0..8 {
-        let press = presses & (1 << bit);
-        if press != 0 {
-            close |= act(app, |app| {
-                let action = app.press(press);
-                did |= tick::ticks(&action);
-                action
-            });
-        }
-    }
-    if did {
-        tick::play(session, ui::gain(app.volume));
-    }
-    hold_keys(session);
-    redraw(session, app);
-    close
-}
-
-/// Keys pressed on the keyboard, with shift held or not: typed into the search box if it took
-/// typing before this poll (`typing`), otherwise space pauses. Keys PengTube takes from the title
-/// as arrows and accept come through [`pressed`] too, and are not handled again here unless
-/// typing.
-pub fn keys(session: &Host, keys: &[u8], shift: bool, ctrl: bool, typing: bool) {
+/// The phone is held as `hold` now: the page is laid out for it, and what plays fills the screen on
+/// its side. The first time PengTube opens on its side this comes before that.
+pub fn rotated(hold: Hold) {
     let mut guard = lock();
     let Some(app) = guard.as_mut() else {
         return;
     };
-    let mut changed = false;
+    app.rotate(hold);
+    act(app, |_| Action::Fill);
+    redraw(app);
+}
+
+/// One of `nav`'s presses while PengTube is open. Whether PengTube is to close.
+pub fn pressed(session: &Host, press: u8) -> bool {
+    let mut guard = lock();
+    let Some(app) = guard.as_mut() else {
+        return false;
+    };
     let mut did = false;
-    for &vk in keys {
-        let typing = typing && app.typing.is_some();
-        if !typing && vk != ui::VK_SPACE && vk != ui::VK_R {
-            continue;
-        }
-        act(app, |app| {
-            let action = if ctrl && typing {
-                app.chord(vk)
-            } else {
-                app.key(vk, shift)
-            };
-            // Typing makes no sound.
-            did |= !typing && tick::ticks(&action);
-            action
-        });
-        changed = true;
-    }
+    let close = act(app, |app| {
+        let action = app.press(press);
+        did = tick::ticks(&action);
+        action
+    });
     if did {
         tick::play(session, ui::gain(app.volume));
     }
-    if changed {
-        hold_keys(session);
-        redraw(session, app);
+    hold_keys(session);
+    redraw(app);
+    close
+}
+
+/// Text typed into the search box, if that still takes it.
+pub fn text(text: &str) {
+    let mut guard = lock();
+    if let Some(app) = guard.as_mut()
+        && app.write(text)
+    {
+        redraw(app);
     }
+}
+
+/// A key PengTube took, with control held or not, for the search box if that still takes typing.
+/// Typing makes no sound.
+pub fn key(session: &Host, vk: u8, ctrl: bool) {
+    let mut guard = lock();
+    let Some(app) = guard.as_mut() else {
+        return;
+    };
+    act(app, |app| if ctrl { app.chord(vk) } else { app.key(vk) });
+    hold_keys(session);
+    redraw(app);
 }
 
 /// Reads the clipboard, away from the title's thread, and pastes it into the search box if it is
@@ -443,28 +457,25 @@ pub fn keys(session: &Host, keys: &[u8], shift: bool, ctrl: bool, typing: bool) 
 /// first to give text wins.
 fn paste() {
     std::thread::spawn(|| {
-        let Some(session) = crate::session() else {
-            return;
-        };
         let readers: [&[&str]; 3] = [
             &["wl-paste", "--no-newline", "--type", "text/plain"],
             &["xclip", "-selection", "clipboard", "-out"],
             &["xsel", "--clipboard", "--output"],
         ];
         let text = readers.iter().find_map(|words| clipboard(words));
-        let Some(text) = text else {
-            session.log(
-                LogLevel::Info,
-                "PengTube: cannot paste: no clipboard reader worked (wl-paste, xclip or xsel)",
-            );
-            return;
-        };
         let mut guard = lock();
         let Some(app) = guard.as_mut() else {
             return;
         };
+        let Some(text) = text else {
+            crate::log(
+                LogLevel::Warn,
+                "cannot paste: no clipboard reader worked (wl-paste, xclip or xsel)",
+            );
+            return;
+        };
         if app.paste(&text) {
-            redraw(session, app);
+            redraw(app);
         }
     });
 }
@@ -492,6 +503,7 @@ fn hold_keys(session: &Host) {
         return;
     };
     let held = session.input().focus(hold) && hold;
+    session.input_ext().set_want_text(hold);
     HOLDING.store(held, Ordering::Release);
 }
 
@@ -529,10 +541,10 @@ fn act(app: &mut App, press: impl FnOnce(&mut App) -> Action) -> bool {
                 player.paused.store(app.paused, Ordering::Release);
             }
         }
-        Action::Turn => {
+        Action::Fill => {
             let playing = PLAYING.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(player) = &playing.player {
-                player.turned.store(app.turned, Ordering::Release);
+                player.show_as(app.view());
             }
         }
         Action::Background(_) | Action::Autoplay(_) => save(app),
@@ -582,9 +594,8 @@ fn play(app: &mut App, index: usize) {
 
 /// Starts `video`, the one with `id`, as `app` has the switches.
 fn start_player(app: &App, video: player::Video, id: String) -> player::Player {
-    let screen = VIDEO.load(Ordering::Acquire);
     let ended = Box::new(move |played| finished(&id, played));
-    player::Player::start(screen, video, app.turned, ui::gain(app.volume), ended)
+    player::Player::start(video, app.view(), ui::gain(app.volume), ended)
 }
 
 /// Starts the video playing again `by` seconds on from where it is, or back if `by` is below 0.
@@ -619,23 +630,20 @@ fn skipped_to(at: f64, by: f64, length: Option<f64>) -> f64 {
 
 /// The video `id` is over: the next in the feed plays if it `played`, otherwise its place says so.
 fn finished(id: &str, played: bool) {
-    let Some(session) = crate::session() else {
-        return;
-    };
     let mut guard = lock();
     let Some(app) = guard.as_mut() else {
         return;
     };
     if !played {
         app.fail(id);
-        redraw(session, app);
+        redraw(app);
         return;
     }
     let Some(next) = app.after(id) else {
         return;
     };
     act(app, |_| Action::Play(next));
-    redraw(session, app);
+    redraw(app);
 }
 
 /// Starts searching for `query`: the feed says so until the results come, then fills in their
@@ -653,9 +661,6 @@ fn search(app: &mut App, query: String) {
     let video = matches!(target, crate::link::Target::Video(_));
     app.note = Some("Searching…".to_string());
     std::thread::spawn(move || {
-        let Some(session) = crate::session() else {
-            return;
-        };
         let current = || SEARCHES.load(Ordering::Acquire) == this;
         let found = feed::search(&query, feed::PAGE);
         let ids: Vec<String> = {
@@ -674,18 +679,18 @@ fn search(app: &mut App, query: String) {
                     }
                 }
                 Err(e) => {
-                    session.log(LogLevel::Info, &format!("PengTube: cannot search: {e}"));
+                    crate::log(LogLevel::Warn, &format!("cannot search: {e}"));
                     app.found(Vec::new());
                     app.note = Some("Cannot search right now".to_string());
                 }
             }
-            redraw(session, app);
+            redraw(app);
             app.entries.iter().map(|e| e.id.clone()).collect()
         };
         if ids.is_empty() {
             return;
         }
-        thumbnails(session, &ids, 0, current);
+        thumbnails(&ids, 0, current);
     });
 }
 
@@ -694,9 +699,6 @@ fn search(app: &mut App, query: String) {
 fn more(query: String, count: usize) {
     let this = SEARCHES.load(Ordering::Acquire);
     std::thread::spawn(move || {
-        let Some(session) = crate::session() else {
-            return;
-        };
         let current = || SEARCHES.load(Ordering::Acquire) == this;
         let found = feed::search(&query, count);
         let (start, ids): (usize, Vec<String>) = {
@@ -710,13 +712,13 @@ fn more(query: String, count: usize) {
             let added = match found {
                 Ok(entries) => app.more(entries),
                 Err(e) => {
-                    session.log(LogLevel::Info, &format!("PengTube: cannot find more: {e}"));
+                    crate::log(LogLevel::Warn, &format!("cannot find more: {e}"));
                     app.no_more();
-                    redraw(session, app);
+                    redraw(app);
                     return;
                 }
             };
-            redraw(session, app);
+            redraw(app);
             let ids = app.entries[added.clone()]
                 .iter()
                 .map(|e| e.id.clone())
@@ -724,15 +726,16 @@ fn more(query: String, count: usize) {
             (added.start, ids)
         };
         if !ids.is_empty() {
-            thumbnails(session, &ids, start, current);
+            thumbnails(&ids, start, current);
         }
     });
 }
 
 /// Fetches the thumbnails of `ids`, the feed's from `start` on, putting each in as it comes while
 /// the search is `current`.
-fn thumbnails(session: &Host, ids: &[String], start: usize, current: impl Fn() -> bool) {
+fn thumbnails(ids: &[String], start: usize, current: impl Fn() -> bool) {
     let shown = feed::thumbnails(ids, |index, thumb| {
+        let thumb = thumb.map(ui::thumbs);
         let mut guard = lock();
         let Some(app) = guard.as_mut() else {
             return;
@@ -743,11 +746,31 @@ fn thumbnails(session: &Host, ids: &[String], start: usize, current: impl Fn() -
         if let Some(entry) = app.entries.get_mut(start + index) {
             entry.thumb = thumb;
         }
-        redraw(session, app);
+        redraw(app);
     });
-    if let Err(e) = shown {
-        session.log(LogLevel::Info, &format!("PengTube: no thumbnails: {e}"));
+    if let Err(e) = shown
+        && current()
+    {
+        crate::log(LogLevel::Warn, &format!("no thumbnails: {e}"));
     }
+}
+
+/// Stands in for a video playing: how loud it is, and whether it is paused.
+#[cfg(test)]
+pub fn stand_in() -> impl Fn() -> (f32, bool) {
+    let player = player::Player::silent();
+    let (volume, paused) = (player.volume.clone(), player.paused.clone());
+    PLAYING.lock().unwrap().player = Some(player);
+    move || {
+        let volume = f32::from_bits(volume.load(Ordering::Acquire));
+        (volume, paused.load(Ordering::Acquire))
+    }
+}
+
+/// Reads the screen's state.
+#[cfg(test)]
+pub fn look<R>(look: impl FnOnce(&App) -> R) -> R {
+    look(lock().as_ref().expect("PengTube has started"))
 }
 
 #[cfg(test)]
@@ -865,9 +888,11 @@ mod tests {
         ];
         for (name, (width, height), want) in cases {
             let pill = draw_blank(width, height);
-            let fitted = fit_pill(&pill);
+            let fitted = fit_pill(Hold::Upright, &pill);
             assert_eq!((fitted.width, fitted.height), want, "{name}");
         }
+        let side = fit_pill(Hold::Side, &draw_blank(200, 80));
+        assert_eq!((side.width, side.height), (116, 36), "wider on its side");
     }
 
     fn draw_blank(width: u32, height: u32) -> Art {

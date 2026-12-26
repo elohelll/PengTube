@@ -7,7 +7,7 @@ use std::io::Read;
 use crate::art::Art;
 use crate::launch;
 use crate::link::{self, Target};
-use crate::ui::{Entry, THUMB};
+use crate::ui::{Entry, UPRIGHT};
 
 /// How many more videos the feed asks for each time: the first when searching, then more as the
 /// highlight nears its end.
@@ -53,7 +53,7 @@ pub fn search(query: &str, count: usize) -> Result<Vec<Entry>, String> {
         output: mut out,
         errors: mut err,
         ..
-    } = launch::run("yt-dlp", &args, true, None, 0)?;
+    } = launch::yt_dlp(&args)?;
     let said = std::thread::spawn(move || {
         let mut text = String::new();
         let _ = err.read_to_string(&mut text);
@@ -115,10 +115,10 @@ fn length(seconds: f64) -> String {
     }
 }
 
-/// Fetches the thumbnails of `ids` in order, handing each to `got` as it comes; one that cannot
-/// be fetched comes as `None`.
+/// Fetches the thumbnails of `ids` in order, the size of those upright, handing each to `got` as it
+/// comes; one that cannot be fetched comes as `None`.
 pub fn thumbnails(ids: &[String], mut got: impl FnMut(usize, Option<Art>)) -> Result<(), String> {
-    let (width, height) = THUMB;
+    let (width, height) = UPRIGHT.thumb;
     let bytes = (width * height * 4) as usize;
     let scale = format!("scale={width}:{height}");
     // Each thumbnail is followed by zeros and cut to its size, so one that fails is nothing but
